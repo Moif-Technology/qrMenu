@@ -150,8 +150,11 @@ async function notifyTakeaways(kind) {
   let sent = 0;
   for (const k of rs.recordset) {
     const orderNo = `${String(k.KotPrefix || "").trim()}-${k.KotNumber}`.replace(/^-/, "");
-    const name =
-      (String(k.Remarks || "").match(/^Name: ([^|]+)/)?.[1] || String(k.CustomerName || "")).trim() || "there";
+    // The name is typed by the guest and goes out from our WhatsApp number to
+    // a number they also typed: allow only a plain name (letters, spaces,
+    // ' and -), never links, digits or free text.
+    const rawName = (String(k.Remarks || "").match(/^Name: ([^|]+)/)?.[1] || String(k.CustomerName || "")).trim();
+    const name = /^[\p{L}\p{M} '-]{1,30}$/u.test(rawName) ? rawName : "there";
     const to = toWaPhone(k.MobileNo);
     const message = makeMessage(name, orderNo, restaurant);
 

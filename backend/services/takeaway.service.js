@@ -70,7 +70,9 @@ export async function resolveTakeawayContext(token) {
     stationId,
     takeaway: takeawayAreaId ? { areaId: takeawayAreaId } : null,
     table,
-    tables: tablesRs.recordset.map(toTable),
+    // Only a counter QR gets the table list (the guest picks where they sit).
+    // A table QR must not hand out signed tokens for every other table.
+    tables: table ? [] : tablesRs.recordset.map(toTable),
   };
 }
 
