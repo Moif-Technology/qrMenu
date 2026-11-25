@@ -66,7 +66,7 @@ export async function createKot(req, res) {
 
     // Decide status code (400 for validation-ish, else 500)
     const msg = String(diag.message || "").toLowerCase();
-    const code = (msg.includes("required") || msg.includes("tableid") || msg.includes("payload")) ? 400 : 500;
+    const code = err?.status || ((msg.includes("required") || msg.includes("tableid") || msg.includes("payload")) ? 400 : 500);
 
     // Return safe details to client (full debug only when NOT production)
     return res.status(code).json({

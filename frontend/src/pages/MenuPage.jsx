@@ -23,7 +23,7 @@ import { getImageMapping, getQrCategories, getQrMenuItems, getSingleProductImage
 import { getPackageHeaders } from "../services/package.service";
 import { getPublicSettings, isChefSpecialActive, chefSpecialIds } from "../services/settings.service";
 import { checkTableOrders } from "../services/payment.service";
-
+import { useEventOrder, useIsTakeaway } from "../features/event/store";
 // ————————————————————————————————————————————————
 // Constants
 const COMMON_IMAGE =
@@ -430,6 +430,8 @@ export default function MenuPage() {
   const tableNo = useCart((s) => s.tableNo);
   const tableName = useCart((s) => s.tableName);
   const token = useCart((s) => s.token);
+  const isTakeaway = useIsTakeaway();
+  const takeawayAddTo = useEventOrder((s) => s.addTo);
   const navigate = useNavigate();
   const { t } = useTranslation();
   const lang = useUI((s) => s.lang);
@@ -2038,8 +2040,9 @@ export default function MenuPage() {
     selectedMainGroupId !== null || selectedGroupId !== null
       ? "Refine your selection"
       : "Delicious varieties";
-  const tableDisplayLabel =
-    tableNo !== null && tableNo !== undefined && String(tableNo).trim() !== ""
+  const tableDisplayLabel = isTakeaway
+    ? (takeawayAddTo ? t("event.checkout.add_title", { no: takeawayAddTo.orderNo }) : t("event.takeaway"))
+    : tableNo !== null && tableNo !== undefined && String(tableNo).trim() !== ""
       ? t("common.table_label", { id: tableNo })
       : tableName || "";
 
@@ -2058,7 +2061,7 @@ export default function MenuPage() {
         isHome={!selectedMainGroupId && !selectedGroupId && !activeCat && search.trim() === ""}
         tableLabel={tableDisplayLabel}
       />
-      
+
       {/* Payment/Billing Banner - Show when table has ongoing orders */}
       {hasOngoingOrders && token && (
         <div className="sticky top-[73px] z-30 mx-auto max-w-6xl px-4 sm:px-6 pt-4">

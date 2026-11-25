@@ -329,7 +329,9 @@ export async function removeProduct(req, res, next) {
  */
 export async function getQrCategories(req, res, next) {
   try {
-    const categories = await getQrMenuCategories();
+    // stationId: festival QR guests see only their station's menu
+    const stationId = Number(req.query.stationId) || null;
+    const categories = await getQrMenuCategories({ stationId });
     res.json({ ok: true, data: categories });
   } catch (error) {
     next(error);
@@ -344,6 +346,8 @@ export async function getQrCategories(req, res, next) {
 export async function getQrMenuItemsController(req, res, next) {
   try {
     const { page = 1, pageSize = 24, search = "", qrMainGroupId, qrGroupId, qrSubgroupId, productId, productIds, sort = "new", _t } = req.query;
+    // stationId: festival QR guests see only their station's menu and prices
+    const stationId = Number(req.query.stationId) || null;
 
     // productIds: comma-separated ProductID list (Chef's Special multi-pick)
     const productIdList = String(productIds || "")
@@ -358,7 +362,7 @@ export async function getQrMenuItemsController(req, res, next) {
     const hasSearch = search && search.trim().length > 0;
     const cacheKey = (hasSearch || skipCache)
       ? null // Don't cache search results or when cache-busting
-      : `qr-menu-items:${qrMainGroupId || 'all'}:${qrGroupId || 'all'}:${qrSubgroupId || 'all'}:${productId || 'all'}:${productIdList.join('_') || 'all'}:${page}:${pageSize}:${sort}`;
+      : `qr-menu-items:${qrMainGroupId || 'all'}:${qrGroupId || 'all'}:${qrSubgroupId || 'all'}:${productId || 'all'}:${productIdList.join('_') || 'all'}:${page}:${pageSize}:${sort}:${stationId || 'all'}`;
     
     // Check cache first (only if not skipping cache)
     let result = (!skipCache && cacheKey) ? qrMenuCache.get(cacheKey) : null;
@@ -380,7 +384,8 @@ export async function getQrMenuItemsController(req, res, next) {
         qrSubgroupId: qrSubgroupId ? Number(qrSubgroupId) : null,
         productId: productId ? Number(productId) : null,
         productIds: productIdList.length > 0 ? productIdList : null,
-        sort
+        sort,
+        stationId,
       });
       
       // Cache the result (only if no search and not cache-busting)

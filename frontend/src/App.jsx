@@ -47,7 +47,7 @@ const isAppDomain =
 // links still point at the unprefixed paths, so redirect them into the
 // /opaia context before the router mounts. Admin, legal, and reservation
 // staff pages stay unprefixed.
-const GUEST_ROUTE_RE = /^\/(menu$|r\/|package\/)/;
+const GUEST_ROUTE_RE = /^\/(menu$|r\/|e\/|o\/|package\/)/;
 if (
   typeof window !== "undefined" &&
   !isAppDomain &&
@@ -81,7 +81,9 @@ const PrivacyPolicyPage = lazy(() => import("./pages/PrivacyPolicyPage"));
 const MenuPage = lazy(() => import("./pages/MenuPage"));
 const PackageDetailsPage = lazy(() => import("./pages/PackageDetailsPage"));
 const TableSummary = lazy(() => import("./pages/TableSummary"));
-const QRGenerator = lazy(() => import("./pages/QRGenerator"));
+// Event (festival stall) ordering: Dine in / Take away
+const EventStartPage = lazy(() => import("./features/event/pages/EventStartPage"));
+const TakeawayOrderPage = lazy(() => import("./features/event/pages/TakeawayOrderPage"));const QRGenerator = lazy(() => import("./pages/QRGenerator"));
 const QRMenuManagement = lazy(() => import("./pages/QRMenuManagement"));
 const ReservationPage = lazy(() => import("./pages/ReservationPage"));
 const WalkInPage = lazy(() => import("./pages/WalkInPage"));
@@ -112,6 +114,7 @@ const AdminWaitlist = lazy(() => import("./pages/admin/AdminWaitlist"));
 const AdminCustomers = lazy(() => import("./pages/admin/AdminCustomers"));
 const AdminQRCodes = lazy(() => import("./pages/admin/AdminQRCodes"));
 const AdminWhatsApp = lazy(() => import("./pages/admin/AdminWhatsApp"));
+const AdminMessages = lazy(() => import("./pages/admin/AdminMessages"));
 const AdminMenu = lazy(() => import("./pages/admin/AdminMenu"));
 const AdminSettings = lazy(() => import("./pages/admin/AdminSettings"));
 
@@ -157,8 +160,17 @@ export default function App() {
                 {/* ── Existing routes (unchanged) ── */}
                 <Route path="/package/:packageId" element={<PackageDetailsPage />} />
                 <Route path="/r/:token" element={<TableSummary />} />
-                <Route path="/qr-generator" element={<QRGenerator />} />
-                <Route path="/qr-menu-management" element={<QRMenuManagement />} />
+                <Route path="/e/:token" element={<EventStartPage />} />
+                <Route path="/o/:token" element={<TakeawayOrderPage />} />                <Route path="/qr-generator" element={<QRGenerator />} />
+                {/* Writes need the admin JWT (adminOnlyForWrites), so the page must too. */}
+                <Route
+                  path="/qr-menu-management"
+                  element={
+                    <RequireAdmin>
+                      <QRMenuManagement />
+                    </RequireAdmin>
+                  }
+                />
                 <Route path="/reservation" element={<ReservationPage />} />
                 <Route path="/walk-in" element={<WalkInPage />} />
                 <Route path="/reservation-form" element={<ReservationFormPage />} />
@@ -198,6 +210,7 @@ export default function App() {
                   <Route path="menu" element={<AdminMenu />} />
                   <Route path="qr-codes" element={<AdminQRCodes />} />
                   <Route path="whatsapp" element={<AdminWhatsApp />} />
+                  <Route path="messages" element={<AdminMessages />} />
                   <Route path="reports" element={<AdminReports />} />
                   <Route path="settings" element={<AdminSettings />} />
                 </Route>

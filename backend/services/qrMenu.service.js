@@ -11,6 +11,8 @@ const T_QR_GROUP = "dbo.QrGroupMaster";
 const T_QR_SUBGROUP = "dbo.QrSubgroup";
 const T_QR_PRODUCT_MASTER = "dbo.QrProductMaster";
 const T_QR_PRODUCT_CHILD = "dbo.QrProductChild";
+// Restaurant station: whose prices restaurant guests see when no station is asked for.
+const DEFAULT_STATION_ID = Number(process.env.QR_DEFAULT_STATION_ID) || 10;
 const T_IMAGES = "dbo.ImageMaster";
 
 const q = (n) => `[${n}]`;
@@ -1250,9 +1252,18 @@ export async function removeProductFromQrMenu(productId) {
  * Get QR Menu Categories (Groups and Subgroups) for frontend menu display
  * Returns groups with their subgroups
  */
-export async function getQrMenuCategories() {
+// stationId (festival ordering): only groups that have that station's products.
+export async function getQrMenuCategories({ stationId = null } = {}) {
   const pool = await connectToDb();
   const request = pool.request();
+  request.input("stationId", mssql.Int, stationId || null);
+  const stationGroupFilter = stationId
+    ? ` AND EXISTS (
+        SELECT 1 FROM ${T_QR_PRODUCT_MASTER} sp
+        JOIN ${T_QR_PRODUCT_CHILD} sc ON sc.${q("ProductID")} = sp.${q("ProductID")}
+        WHERE sp.${q("QrGroupID")} = g.${q("QrGroupID")} AND sp.${q("IsActive")} = 1
+          AND sc.${q("StationID")} = @stationId)`
+    : "";
 
   const mainGroupsSql = `
     SELECT
@@ -1279,11 +1290,11 @@ export async function getQrMenuCategories() {
       ${q("GroupCode")} AS code,
       ${q("GroupDescriptionArabic")} AS name_ar,
       ${q("SortOrder")} AS sortOrder
-    FROM ${T_QR_GROUP}
-    WHERE ${q("IsActive")} = 1
+    FROM ${T_QR_GROUP} g
+    WHERE ${q("IsActive")} = 1${stationGroupFilter}
     ORDER BY ${q("SortOrder")} ASC, ${q("GroupDescription")} ASC
   `;
-  
+
   const groupsResult = await request.query(groupsSql);
   const groups = groupsResult.recordset.map(group => ({
     ...group,
@@ -1355,7 +1366,9 @@ export async function getQrMenuCategories() {
         type: "mainGroup",
         groups: groupsByMainGroup[normalizedMainGroupId] || []
       };
-    }),
+    })
+      // A station menu hides main groups left with no groups after the filter.
+      .filter(mainGroup => !stationId || mainGroup.groups.length > 0),
     ...groupsWithSubgroups
       .filter(group => !group.mainGroupId)
       .map(group => ({ ...group, type: "group" }))
@@ -1384,10 +1397,18 @@ export async function getQrMenuItems({
   productId = null,
   productIds = null,
   sort = "new",
+  stationId = null,
 }) {
   const pool = await connectToDb();
   const request = pool.request();
-  
+  // Festival ordering: only that station's products, priced from that
+  // station's QrProductChild row. Null = restaurant menu as before.
+  request.input("stationId", mssql.Int, stationId || null);
+  request.input("defaultStationId", mssql.Int, DEFAULT_STATION_ID);
+  const stationFilter = stationId
+    ? ` AND EXISTS (SELECT 1 FROM ${T_QR_PRODUCT_CHILD} sc WHERE sc.${q("ProductID")} = qpm.${q("ProductID")} AND sc.${q("StationID")} = @stationId)`
+    : "";
+
   // Calculate offset
   const offset = (page - 1) * pageSize;
   const limit = pageSize;
@@ -1435,6 +1456,8 @@ export async function getQrMenuItems({
     whereClause += ` AND qpm.${q("ProductID")} IN (${placeholders.join(", ")})`;
     productIds.forEach((id, i) => request.input(`productIdIn${i}`, mssql.BigInt, id));
   }
+
+  whereClause += stationFilter;
 
   // Determine ORDER BY
   let orderBy = `qpm.${q("ModOn")} DESC, qpm.${q("CrOn")} DESC`;
@@ -1509,7 +1532,14 @@ export async function getQrMenuItems({
         qpc_inner.${q("StationID")}
       FROM ${T_QR_PRODUCT_CHILD} qpc_inner WITH (NOLOCK)
       WHERE qpc_inner.${q("ProductID")} = qpm.${q("ProductID")}
-      ORDER BY qpc_inner.${q("ModOn")} DESC, qpc_inner.${q("CrOn")} DESC
+      -- Price row: the requested station's; with no station (restaurant guests)
+      -- prefer the restaurant station / blank-station rows, so adding festival
+      -- prices never changes the restaurant's prices. Newest row breaks ties.
+      ORDER BY CASE
+          WHEN qpc_inner.${q("StationID")} = COALESCE(@stationId, @defaultStationId) THEN 0
+          WHEN @stationId IS NULL AND qpc_inner.${q("StationID")} IS NULL THEN 0
+          ELSE 1 END,
+        qpc_inner.${q("ModOn")} DESC, qpc_inner.${q("CrOn")} DESC
     ) qpc
     -- Look up UniqueMultiProductID from the source ProductChild (not copied to QR table)
     OUTER APPLY (
@@ -1647,6 +1677,9 @@ export async function getQrMenuItems({
     countWhereClause += ` AND qpm.${q("ProductID")} IN (${placeholders.join(", ")})`;
     productIds.forEach((id, i) => countRequest.input(`productIdIn${i}`, mssql.BigInt, id));
   }
+
+  countRequest.input("stationId", mssql.Int, stationId || null);
+  countWhereClause += stationFilter;
 
   const countSql = `
     SELECT COUNT(*) AS total

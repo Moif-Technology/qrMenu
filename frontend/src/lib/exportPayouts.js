@@ -40,14 +40,14 @@ function rangeLabel(fromDate, toDate) {
  * columns: [{ header: "Date", key: "date" | (row) => value, align?: "right" }]
  * rows: array of plain objects already shaped for display
  */
-export function exportPayoutsPdf({ title, fromDate, toDate, columns, rows, fileName, footerNote }) {
+export function exportPayoutsPdf({ title, fromDate, toDate, rangeText, columns, rows, fileName, footerNote }) {
   const doc = new jsPDF({ orientation: columns.length > 6 ? "landscape" : "portrait", unit: "pt" });
 
   doc.setFontSize(14);
   doc.text(title, 40, 40);
   doc.setFontSize(10);
   doc.setTextColor(100);
-  doc.text(`Date range: ${rangeLabel(fromDate, toDate)}`, 40, 58);
+  doc.text(`Date range: ${rangeText || rangeLabel(fromDate, toDate)}`, 40, 58);
   doc.text(`Generated: ${fmtLocalNow(new Date())}`, 40, 72);
   doc.text(`${rows.length} record${rows.length === 1 ? "" : "s"}`, 40, 86);
 
@@ -74,13 +74,13 @@ export function exportPayoutsPdf({ title, fromDate, toDate, columns, rows, fileN
   doc.save(fileName.endsWith(".pdf") ? fileName : `${fileName}.pdf`);
 }
 
-export function exportPayoutsExcel({ title, fromDate, toDate, columns, rows, fileName }) {
+export function exportPayoutsExcel({ title, fromDate, toDate, rangeText, columns, rows, fileName }) {
   const header = columns.map((c) => c.header);
   const body = rows.map((r) => columns.map((c) => (typeof c.key === "function" ? c.key(r) : r[c.key] ?? "")));
 
   const sheetData = [
     [title],
-    [`Date range: ${rangeLabel(fromDate, toDate)}`],
+    [`Date range: ${rangeText || rangeLabel(fromDate, toDate)}`],
     [`Generated: ${fmtLocalNow(new Date())}`],
     [],
     header,

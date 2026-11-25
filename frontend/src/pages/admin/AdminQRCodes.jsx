@@ -17,6 +17,7 @@ export default function AdminQRCodes() {
   const [qrData, setQrData] = useState(null);
   const [copied, setCopied] = useState(false);
   const [copiedImage, setCopiedImage] = useState(false);
+  const [eventQr, setEventQr] = useState(false);
 
   useEffect(() => {
     (async () => {
@@ -53,8 +54,25 @@ export default function AdminQRCodes() {
 
   const handleGenerate = async (e) => {
     e.preventDefault();
-    if (!tableId.trim()) return setError("Table ID is required");
     if (!area || !area.trim()) return setError("Please select an area");
+    // Festival QR with no table = the counter QR. It carries the area's ID;
+    // the backend finds that station's take away area when it is scanned.
+    const counterQr = eventQr && !tableId.trim();
+    if (counterQr) {
+      const areaObj = areas.find((a) => a.areaName === area);
+      setLoading(true); setError(""); setQrData(null); setCopied(false); setCopiedImage(false); setTableNo("");
+      try {
+        const result = await generateQRCode(0, String(areaObj?.areaId || ""), "event");
+        if (result.ok) setQrData(result);
+        else setError(result.error || "Failed to generate QR code");
+      } catch (err) {
+        setError(err.message || "An error occurred");
+      } finally {
+        setLoading(false);
+      }
+      return;
+    }
+    if (!tableId.trim()) return setError("Table ID is required");
     setLoading(true); setError(""); setQrData(null); setCopied(false); setCopiedImage(false);
     if (!tableNo && tableId) {
       const t = tables.find((t) => String(t.id) === tableId);
@@ -62,7 +80,7 @@ export default function AdminQRCodes() {
     }
     const selectedArea = area.trim() || (areas.length > 0 ? areas[0].areaName : "DININ");
     try {
-      const result = await generateQRCode(tableId.trim(), selectedArea);
+      const result = await generateQRCode(tableId.trim(), selectedArea, eventQr ? "event" : undefined);
       if (result.ok) setQrData(result);
       else setError(result.error || "Failed to generate QR code");
     } catch (err) {
@@ -76,7 +94,9 @@ export default function AdminQRCodes() {
     if (!qrData?.qrCode) return;
     const link = document.createElement("a");
     link.href = qrData.qrCode;
-    link.download = tableNo ? `qr_table_${tableNo}.png` : `qr_table_${qrData.tableId}.png`;
+    link.download = String(qrData.tableId) === "0"
+      ? "qr_counter_takeaway.png"
+      : tableNo ? `qr_table_${tableNo}.png` : `qr_table_${qrData.tableId}.png`;
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
@@ -163,6 +183,22 @@ export default function AdminQRCodes() {
               )}
             </div>
           </div>
+
+          <label className="flex items-start gap-3 text-[15px] text-[var(--ink)] cursor-pointer">
+            <input
+              type="checkbox"
+              checked={eventQr}
+              onChange={(e) => setEventQr(e.target.checked)}
+              disabled={loading}
+              className="mt-1 h-4 w-4 accent-[var(--brass)]"
+            />
+            <span>
+              Festival QR
+              <span className="block text-sm text-[var(--ink-faint)] mt-0.5">
+                Guests choose Dine in or Take away. For the counter QR, pick a festival area and leave the table empty.
+              </span>
+            </span>
+          </label>
 
           {error && <div className="rounded-xl bg-[#F6E7E2] border border-[#E3C4BB] text-[var(--danger)] text-sm px-4 py-2.5">{error}</div>}
 

@@ -7,9 +7,10 @@ import { API } from "../lib/api.js";
  * @param {string} area - The area name (default: "DININ")
  * @returns {Promise<{ok: boolean, qrCode?: string, url?: string, token?: string, tableId?: string, area?: string, error?: string}>}
  */
-export async function generateQRCode(tableId, area = "DININ") {
+export async function generateQRCode(tableId, area = "DININ", kind) {
   try {
-    const response = await API.post("/qr/generate", { tableId, area });
+    // kind "event": festival QR (/e/) that opens the Dine in / Take away choice
+    const response = await API.post("/qr/generate", { tableId, area, kind });
     return response.data;
   } catch (error) {
     console.error("[QR Service] Error generating QR code:", error);

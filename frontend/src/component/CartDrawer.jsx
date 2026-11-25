@@ -14,6 +14,8 @@ import {
   validatePhoneForSelectedCountry,
 } from "../utils/phoneRules";
 import { createPortal } from "react-dom";
+import { useIsTakeaway } from "../features/event/store";
+import TakeawayCheckoutSheet from "../features/event/components/TakeawayCheckoutSheet";
 
 function isValidCustomerPhone(phone) {
   return validatePhoneForSelectedCountry(phone, "ae").valid;
@@ -145,6 +147,8 @@ export default function CartDrawer({ open, onClose }) {
   const [editingLine, setEditingLine] = useState(null);
   const [phoneError, setPhoneError] = useState("");
   const [showMobileSheet, setShowMobileSheet] = useState(false);
+  const isTakeaway = useIsTakeaway();
+  const [showTakeawaySheet, setShowTakeawaySheet] = useState(false);
   const total = subtotal();
   const { t } = useTranslation();
 
@@ -267,6 +271,11 @@ export default function CartDrawer({ open, onClose }) {
 
   function handleSend() {
     if (!hasSendableItems || sending) return;
+    // Festival take away: no table, own checkout (name/mobile optional).
+    if (isTakeaway) {
+      setShowTakeawaySheet(true);
+      return;
+    }
     if (!tableId) {
       alert("Table ID is missing. Please scan the QR code on your table to continue.");
       return;
@@ -486,7 +495,7 @@ export default function CartDrawer({ open, onClose }) {
               ) : (
                 <>
                   <Icon name="send" className="h-4 w-4 mr-2" />
-                  {t("cart.send")}
+                  {isTakeaway ? t("event.checkout.continue") : t("cart.send")}
                 </>
               )}
             </button>
@@ -540,6 +549,18 @@ export default function CartDrawer({ open, onClose }) {
           setCustomerPhone("");
           setPhoneError("");
           submitCurrentOrder({ skipPhone: true });
+        }}
+      />
+
+      <TakeawayCheckoutSheet
+        open={showTakeawaySheet}
+        onClose={() => setShowTakeawaySheet(false)}
+        payload={orderPayload}
+        total={total}
+        onPlaced={() => {
+          setShowTakeawaySheet(false);
+          clear();
+          onClose?.();
         }}
       />
     </div>

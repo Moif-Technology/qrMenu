@@ -1,5 +1,6 @@
 import { API } from "../lib/api";
 import { error as logError, warn as logWarn } from "../lib/logger";
+import { getEventStationId } from "../features/event/store";
 
 
 /** GET /api/menu/categories */
@@ -89,7 +90,10 @@ export async function getImageMapping() {
 /** GET /api/qr-menu/categories */
 export async function getQrCategories() {
   try {
-    const response = await API.get("/qr-menu/categories");
+    // Festival QR guests get only their station's categories (null = restaurant).
+    const response = await API.get("/qr-menu/categories", {
+      params: { stationId: getEventStationId() || undefined },
+    });
     if (!response.data || !response.data.ok) {
       throw new Error(response.data?.error || "Invalid response from server");
     }
@@ -136,7 +140,9 @@ export async function getQrMenuItems(params = {}) {
       qrSubgroupId,
       productId,
       productIds: Array.isArray(productIds) ? productIds.join(",") : productIds,
-      sort
+      sort,
+      // Festival QR guests get only their station's dishes and prices.
+      stationId: getEventStationId() || undefined,
     }
   });
 

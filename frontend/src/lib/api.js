@@ -35,7 +35,10 @@ API.interceptors.response.use(
       // Only bounce admin screens. A diner hitting a public route should never
       // be redirected to an admin login.
       const path = window.location.pathname;
-      if (path.startsWith("/admin") && path !== "/admin/login") {
+      const isAdminScreen =
+        (path.startsWith("/admin") && path !== "/admin/login") ||
+        path.endsWith("/qr-menu-management");
+      if (isAdminScreen) {
         window.location.href = "/admin/login";
       }
     }

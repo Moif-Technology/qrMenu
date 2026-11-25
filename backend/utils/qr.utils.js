@@ -24,6 +24,27 @@ export function makeToken(table, area = "DININ") {
   return `${sig}.${payload}`;
 }
 
+// Takeaway order token: signed kotMasterID + order number, so a guest can open
+// only their own ticket. The "o_" prefix keeps it apart from table tokens
+// (the Telr return redirect uses it to send the guest back to /o/ not /r/).
+export function makeOrderToken(kotMasterID, orderNo = "") {
+  const payload = Buffer.from(JSON.stringify({ k: String(kotMasterID), n: String(orderNo) })).toString("base64url");
+  return `o_${sign(`o:${payload}`)}.${payload}`;
+}
+
+export const isOrderToken = (token) => String(token || "").startsWith("o_");
+
+export function decodeOrderToken(token) {
+  const raw = decodeURIComponent(String(token || "").trim());
+  if (!isOrderToken(raw)) throw new Error("Bad order token");
+  const [sig, payload] = raw.slice(2).split(".");
+  if (!sig || !payload || sig !== sign(`o:${payload}`)) throw new Error("Invalid order token");
+  const obj = JSON.parse(Buffer.from(payload, "base64url").toString());
+  const kotMasterID = Number(obj?.k);
+  if (!Number.isFinite(kotMasterID) || kotMasterID <= 0) throw new Error("Invalid order token");
+  return { kotMasterID, orderNo: String(obj?.n || "") };
+}
+
 // Validate and decode token
 export function decodeToken(token) {
   const raw = decodeURIComponent(String(token || "").trim());

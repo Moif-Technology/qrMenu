@@ -12,8 +12,8 @@
 // refetch two unrelated endpoints.
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  AlertTriangle, ArrowDown, ArrowUp, ArrowUpDown, Check, ChevronLeft, ChevronRight,
-  Copy, FileDown, FileSpreadsheet, RefreshCw
+  AlertTriangle, ArrowDown, ArrowRight, ArrowUp, ArrowUpDown, CalendarDays, Check, ChevronLeft, ChevronRight,
+  Clock, Copy, FileDown, FileSpreadsheet, RefreshCw
 } from "lucide-react";
 import api from "../../lib/payoutApi.js";
 import { exportPayoutsPdf, exportPayoutsExcel } from "../../lib/exportPayouts.js";
@@ -63,17 +63,29 @@ function toISODate(d) {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 }
 
+// Range values are datetime-local strings ("YYYY-MM-DDTHH:mm"), the exact
+// shape parseWallClock accepts, so they go to the API untouched.
+const dayRange = (fromDay, toDay) => ({ from: `${toISODate(fromDay)}T00:00`, to: `${toISODate(toDay)}T23:59` });
+
 function presetRange(key) {
   const now = new Date();
-  if (key === "today") return { from: toISODate(now), to: toISODate(now) };
+  if (key === "today") return dayRange(now, now);
+  if (key === "yesterday") {
+    const y = new Date(now);
+    y.setDate(y.getDate() - 1);
+    return dayRange(y, y);
+  }
   if (key === "7d") {
     const start = new Date(now);
     start.setDate(start.getDate() - 6);
-    return { from: toISODate(start), to: toISODate(now) };
+    return dayRange(start, now);
   }
   // "month" - first of the current month to today.
-  return { from: toISODate(new Date(now.getFullYear(), now.getMonth(), 1)), to: toISODate(now) };
+  return dayRange(new Date(now.getFullYear(), now.getMonth(), 1), now);
 }
+
+// "T23:59" alone would stop at 23:59:00 and drop that minute's payments.
+const toParam = (v) => (v && v.length === 16 ? `${v}:59` : v || undefined);
 
 // Money arrives as SQL `money` decoded to a JS float, so adding the raw values
 // accumulates binary drift (12345.674999...). Summing whole fils and dividing
@@ -99,16 +111,42 @@ const FIELDS = [
   { header: "Bill paid", text: (r) => fmt(r.paidBillAmount), raw: (r) => money2(r.paidBillAmount), align: "right", excelType: "money" },
   { header: "Tip", text: (r) => fmt(r.tipAmount), raw: (r) => money2(r.tipAmount), align: "right", excelType: "money" },
   { header: "Service charge", text: (r) => fmt(r.serviceFeeAmount), raw: (r) => money2(r.serviceFeeAmount), align: "right", excelType: "money" },
-  { header: "Paid", text: (r) => fmt(r.paidAmount), raw: (r) => money2(r.paidAmount), align: "right", excelType: "money" }
+  { header: "Paid", text: (r) => fmt(r.paidAmount), raw: (r) => money2(r.paidAmount), align: "right", excelType: "money" },
+  { header: "Platform fee", text: (r) => fmt(r.platformFeeAmount), raw: (r) => money2(r.platformFeeAmount), align: "right", excelType: "money" },
+  { header: "Restaurant gets", text: (r) => fmt(r.restaurantPayoutAmount), raw: (r) => money2(r.restaurantPayoutAmount), align: "right", excelType: "money" }
 ];
 
 const MSO_FORMAT = { text: "\\@", money: "0.00" };
 
-const SORTS = {
-  date: (a, b) => new Date(a.createdAt || 0) - new Date(b.createdAt || 0),
-  paid: (a, b) => Number(a.paidAmount || 0) - Number(b.paidAmount || 0),
-  bill: (a, b) => Number(a.paidBillAmount || 0) - Number(b.paidBillAmount || 0)
+// Sort key -> row field. Every money column sorts; "date" is handled apart.
+const MONEY_FIELDS = {
+  bill: "paidBillAmount",
+  tip: "tipAmount",
+  fee: "serviceFeeAmount",
+  paid: "paidAmount",
+  platform: "platformFeeAmount",
+  payout: "restaurantPayoutAmount"
 };
+
+const dateCmp = (a, b) => new Date(a.createdAt || 0) - new Date(b.createdAt || 0);
+
+function sumAll(rows) {
+  return {
+    billPaid: sumFils(rows, (r) => r.paidBillAmount),
+    tip: sumFils(rows, (r) => r.tipAmount),
+    serviceFee: sumFils(rows, (r) => r.serviceFeeAmount),
+    paid: sumFils(rows, (r) => r.paidAmount),
+    platformFee: sumFils(rows, (r) => r.platformFeeAmount),
+    payout: sumFils(rows, (r) => r.restaurantPayoutAmount),
+    count: rows.length
+  };
+}
+
+// "Sat, 14 Aug 2026" from the "YYYY-MM-DD" day key, read as UTC like the rest.
+const fmtDay = (key) =>
+  new Date(`${key}T00:00:00Z`).toLocaleDateString("en-AE", {
+    weekday: "short", day: "2-digit", month: "short", year: "numeric", timeZone: "UTC"
+  });
 
 function SortTh({ label, k, sort, onSort, align = "left" }) {
   const active = sort.key === k;
@@ -141,6 +179,171 @@ function Stat({ label, value, tone = "default", sub }) {
   );
 }
 
+const PRESETS = [
+  { key: "today", label: "Today" },
+  { key: "yesterday", label: "Yesterday" },
+  { key: "7d", label: "Last 7 days" },
+  { key: "month", label: "This month" }
+];
+
+// Service windows for a single day. Ends at :59 so neighbours never overlap.
+const SHIFTS = [
+  { key: "all", label: "Whole day", from: "00:00", to: "23:59" },
+  { key: "breakfast", label: "Breakfast", from: "06:00", to: "10:59" },
+  { key: "lunch", label: "Lunch", from: "11:00", to: "15:59" },
+  { key: "dinner", label: "Dinner", from: "16:00", to: "23:59" }
+];
+
+const minutesOf = (v) => new Date(`${v}:00Z`).getTime() / 60000;
+
+function coverage(from, to) {
+  const mins = minutesOf(to) - minutesOf(from) + 1; // inclusive of the last minute
+  if (!Number.isFinite(mins)) return "";
+  if (mins <= 0) return null;
+  if (mins % 1440 === 0) return `Covers ${mins / 1440} day${mins === 1440 ? "" : "s"}`;
+  const h = Math.floor(mins / 60);
+  const m = mins % 60;
+  return `Covers ${h ? `${h} h` : ""}${h && m ? " " : ""}${m ? `${m} min` : ""}`;
+}
+
+// A styled button that opens the browser's own date or time picker. The real
+// input stays in the DOM (transparent, under the button) so showPicker() can
+// anchor to it; older browsers without showPicker fall back to focusing it.
+function PickField({ type, value, onChange, min, max, icon, label, children }) {
+  const ref = useRef(null);
+  const Icon = icon;
+  function open() {
+    try { ref.current.showPicker(); } catch { ref.current.focus(); }
+  }
+  return (
+    <div className="relative">
+      <input
+        ref={ref}
+        type={type}
+        value={value}
+        min={min}
+        max={max}
+        tabIndex={-1}
+        aria-hidden="true"
+        onChange={(e) => e.target.value && onChange(e.target.value)}
+        className="absolute inset-0 w-full h-full opacity-0 pointer-events-none"
+      />
+      <button
+        type="button"
+        onClick={open}
+        aria-label={`${label}: ${value}. Change`}
+        className="relative inline-flex items-center gap-2 rounded-lg px-2 py-1.5 text-left hover:bg-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/40 transition group"
+      >
+        <Icon className="w-4 h-4 text-zinc-400 group-hover:text-emerald-600 transition" />
+        {children}
+      </button>
+    </div>
+  );
+}
+
+function RangeEnd({ label, value, onDate, onTime, minDate, maxDate }) {
+  const day = value.slice(0, 10);
+  const time = value.slice(11, 16);
+  return (
+    <div className="flex-1 min-w-0 rounded-xl bg-white border border-zinc-200 px-2 pt-2 pb-1.5 focus-within:border-emerald-500 focus-within:ring-2 focus-within:ring-emerald-500/15 transition">
+      <p className="px-2 text-[11px] font-medium text-zinc-400">{label}</p>
+      <div className="flex flex-wrap items-center">
+        <PickField type="date" value={day} onChange={onDate} min={minDate} max={maxDate} icon={CalendarDays} label={`${label} date`}>
+          <span className="text-sm font-semibold text-zinc-900 whitespace-nowrap">{day ? fmtDay(day) : "Pick a date"}</span>
+        </PickField>
+        <PickField type="time" value={time} onChange={onTime} icon={Clock} label={`${label} time`}>
+          <span className="num text-sm font-semibold text-zinc-900">{time || "--:--"}</span>
+        </PickField>
+      </div>
+    </div>
+  );
+}
+
+function RangePicker({ range, onChange }) {
+  const fromDay = range.from.slice(0, 10);
+  const toDay = range.to.slice(0, 10);
+  const singleDay = fromDay && fromDay === toDay;
+  const activePreset = PRESETS.find((p) => {
+    const r = presetRange(p.key);
+    return r.from === range.from && r.to === range.to;
+  })?.key;
+  const activeShift = singleDay
+    ? SHIFTS.find((s) => range.from.slice(11) === s.from && range.to.slice(11) === s.to)?.key
+    : null;
+  const span = coverage(range.from, range.to);
+
+  const set = (patch) => onChange({ ...range, ...patch });
+  const chip = (active) =>
+    `px-3 py-1.5 text-xs font-semibold rounded-lg border transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/40 ${
+      active
+        ? "bg-emerald-600 text-white border-emerald-600 shadow-sm"
+        : "bg-white text-zinc-600 border-zinc-200 hover:border-zinc-300 hover:text-zinc-900"
+    }`;
+
+  return (
+    <div className="space-y-2.5">
+      <div className="flex flex-wrap gap-1.5" role="group" aria-label="Quick ranges">
+        {PRESETS.map((p) => (
+          <button key={p.key} type="button" aria-pressed={activePreset === p.key} onClick={() => onChange(presetRange(p.key))} className={chip(activePreset === p.key)}>
+            {p.label}
+          </button>
+        ))}
+      </div>
+
+      <div className="flex flex-col sm:flex-row sm:items-center gap-2 rounded-2xl bg-zinc-50 border border-zinc-100 p-1.5">
+        <RangeEnd
+          label="From"
+          value={range.from}
+          maxDate={toDay || undefined}
+          onDate={(d) => set({ from: `${d}T${range.from.slice(11, 16) || "00:00"}` })}
+          onTime={(t) => set({ from: `${fromDay}T${t}` })}
+        />
+        <ArrowRight className="w-4 h-4 text-zinc-300 shrink-0 self-center rotate-90 sm:rotate-0" aria-hidden="true" />
+        <RangeEnd
+          label="To"
+          value={range.to}
+          minDate={fromDay || undefined}
+          onDate={(d) => set({ to: `${d}T${range.to.slice(11, 16) || "23:59"}` })}
+          onTime={(t) => set({ to: `${toDay}T${t}` })}
+        />
+      </div>
+
+      <div className="flex flex-wrap items-center justify-between gap-2 min-h-8">
+        {/* Shifts only make sense inside one day: across a week, "Lunch" would
+            mean Monday 11:00 through Sunday 15:59, not seven lunches. */}
+        {singleDay ? (
+          <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Shift">
+            <span className="text-xs text-zinc-400 mr-1">Shift</span>
+            {SHIFTS.map((s) => (
+              <button
+                key={s.key}
+                type="button"
+                aria-pressed={activeShift === s.key}
+                onClick={() => set({ from: `${fromDay}T${s.from}`, to: `${toDay}T${s.to}` })}
+                className={`px-2.5 py-1 text-xs font-medium rounded-full border transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/40 ${
+                  activeShift === s.key
+                    ? "bg-emerald-50 text-emerald-700 border-emerald-200"
+                    : "text-zinc-500 border-transparent hover:bg-zinc-100 hover:text-zinc-800"
+                }`}
+              >
+                {s.label}
+                <span className="num ml-1 text-[10px] opacity-60">{s.from}-{s.to}</span>
+              </button>
+            ))}
+          </div>
+        ) : (
+          <span className="text-xs text-zinc-400">Pick a single day to filter by shift.</span>
+        )}
+        {span === null ? (
+          <span className="text-xs font-medium text-rose-600">End is before start - move the end time later.</span>
+        ) : (
+          <span className="text-xs text-zinc-500">{span}</span>
+        )}
+      </div>
+    </div>
+  );
+}
+
 export default function PaymentReport({ restaurants = [], onRowClick }) {
   const [range, setRange] = useState(() => presetRange("month"));
   const [shopId, setShopId] = useState("");
@@ -150,6 +353,7 @@ export default function PaymentReport({ restaurants = [], onRowClick }) {
   const [error, setError] = useState("");
   const [page, setPage] = useState(1);
   const [sort, setSort] = useState({ key: "date", dir: "desc" });
+  const [view, setView] = useState("payments");
   const [exporting, setExporting] = useState("");
   const [copiedId, setCopiedId] = useState(null);
   const abortRef = useRef(null);
@@ -170,7 +374,7 @@ export default function PaymentReport({ restaurants = [], onRowClick }) {
         params: {
           status: "PAID",
           from: range.from || undefined,
-          to: range.to || undefined,
+          to: toParam(range.to),
           shopId: shopId || undefined
         }
       });
@@ -196,14 +400,19 @@ export default function PaymentReport({ restaurants = [], onRowClick }) {
   // a full unpaginated scan per keystroke. Same debounce the console already
   // uses for its search and amount filters.
   useEffect(() => {
+    // Same fixed-width format on both ends, so string order is time order.
+    // A backwards range is mid-edit; the picker already says so.
+    if (range.from && range.to && range.from > range.to) return undefined;
     const t = setTimeout(load, 500);
     return () => clearTimeout(t);
-  }, [load]);
+  }, [load, range.from, range.to]);
 
   useEffect(() => () => abortRef.current?.abort(), []);
 
   const sorted = useMemo(() => {
-    const cmp = SORTS[sort.key] || SORTS.date;
+    const f = MONEY_FIELDS[sort.key];
+    // Equal amounts fall back to time order so ties read chronologically.
+    const cmp = f ? (a, b) => Number(a[f] || 0) - Number(b[f] || 0) || dateCmp(a, b) : dateCmp;
     const out = [...rows].sort(cmp);
     return sort.dir === "desc" ? out.reverse() : out;
   }, [rows, sort]);
@@ -217,16 +426,23 @@ export default function PaymentReport({ restaurants = [], onRowClick }) {
   // Totals cover the whole fetched range, not the visible page. They are
   // withheld entirely when the result was capped: a partial total on a money
   // screen gets quoted to a restaurant no matter how it is labelled.
-  const totals = useMemo(() => {
-    if (meta.truncated) return null;
-    return {
-      billPaid: sumFils(rows, (r) => r.paidBillAmount),
-      tip: sumFils(rows, (r) => r.tipAmount),
-      serviceFee: sumFils(rows, (r) => r.serviceFeeAmount),
-      paid: sumFils(rows, (r) => r.paidAmount),
-      count: rows.length
-    };
-  }, [rows, meta.truncated]);
+  const totals = useMemo(() => (meta.truncated ? null : sumAll(rows)), [rows, meta.truncated]);
+
+  // Day-by-day rollup. Days follow the date sort direction; any other sort
+  // key sorts days by that money total instead.
+  const days = useMemo(() => {
+    const groups = new Map();
+    for (const r of rows) {
+      const key = sheetDateTime(r.createdAt).slice(0, 10) || "unknown";
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(r);
+    }
+    const sumKey = { bill: "billPaid", tip: "tip", fee: "serviceFee", paid: "paid", platform: "platformFee", payout: "payout" }[sort.key];
+    const out = [...groups].map(([key, list]) => ({ key, ...sumAll(list) }));
+    out.sort(sumKey ? (a, b) => a[sumKey] - b[sumKey] : (a, b) => a.key.localeCompare(b.key));
+    return sort.dir === "desc" ? out.reverse() : out;
+  }, [rows, sort]);
+  const maxDayPaid = useMemo(() => Math.max(0, ...days.map((d) => d.paid)), [days]);
 
   // The four money columns are written from one another at payment time, so
   // they normally foot by construction. A row that does not foot is a genuine
@@ -244,10 +460,6 @@ export default function PaymentReport({ restaurants = [], onRowClick }) {
     setSort((s) => (s.key === k ? { key: k, dir: s.dir === "asc" ? "desc" : "asc" } : { key: k, dir: "desc" }));
   }
 
-  function applyPreset(key) {
-    setRange(presetRange(key));
-  }
-
   function runExport(kind) {
     if (!rows.length) return;
     setExporting(kind);
@@ -257,10 +469,11 @@ export default function PaymentReport({ restaurants = [], onRowClick }) {
         : null;
       const args = {
         title: shopName ? `${shopName} - Settled Payments` : "Settled Payments Report",
-        fromDate: range.from,
-        toDate: range.to,
+        // Print the range the server applied, with times - range.from is a
+        // local datetime string and rangeLabel would shift it a day.
+        rangeText: `${meta.appliedFrom ? fmtDateTime(meta.appliedFrom) : "..."} - ${meta.appliedTo ? fmtDateTime(meta.appliedTo) : "..."}`,
         rows: sorted,
-        fileName: `settled-payments-${range.from || "all"}-to-${range.to || "all"}`
+        fileName: `settled-payments-${range.from.slice(0, 10) || "all"}-to-${range.to.slice(0, 10) || "all"}`
       };
       if (kind === "pdf") {
         // A PDF is read, not summed - formatted strings are right here.
@@ -352,9 +565,9 @@ export default function PaymentReport({ restaurants = [], onRowClick }) {
             Selected range
           </p>
         </div>
-        <div className="grid grid-cols-2 lg:grid-cols-4 divide-x divide-y divide-ink-700">
+        <div className="grid grid-cols-2 lg:grid-cols-3 xl:grid-cols-6 divide-x divide-y divide-ink-700">
           {loading && !rows.length ? (
-            [0, 1, 2, 3].map((i) => (
+            [0, 1, 2, 3, 4, 5].map((i) => (
               <div key={i} className="px-3 py-3 sm:px-5 sm:py-4">
                 <div className="h-3 w-20 rounded bg-ink-800 animate-pulse" />
                 <div className="h-6 w-28 rounded bg-ink-800 animate-pulse mt-2" />
@@ -380,6 +593,17 @@ export default function PaymentReport({ restaurants = [], onRowClick }) {
               <Stat
                 label="Paid (total charged)"
                 value={totals ? `${CURRENCY} ${fmt(totals.paid)}` : "-"}
+              />
+              <Stat
+                label="Platform fee (incl. VAT)"
+                value={totals ? `${CURRENCY} ${fmt(totals.platformFee)}` : "-"}
+                tone="zinc"
+              />
+              <Stat
+                label="Restaurants receive"
+                value={totals ? `${CURRENCY} ${fmt(totals.payout)}` : "-"}
+                tone="emerald"
+                sub="Before AED 5 transfer fee"
               />
             </>
           )}
@@ -428,48 +652,36 @@ export default function PaymentReport({ restaurants = [], onRowClick }) {
           {/* Range controls live here, not in the page filter bar: that bar is
               scoped to the Transactions tab and its other controls (search,
               method, settlement, batch, amount) mean nothing for this report. */}
-          <div className="mt-3 flex flex-wrap items-end gap-3">
-            <div>
-              <label className="block text-xs text-zinc-400 mb-1">Charged from</label>
-              <input
-                type="date"
-                value={range.from}
-                max={range.to || undefined}
-                onChange={(e) => setRange((r) => ({ ...r, from: e.target.value }))}
-                className={inputCls}
-              />
-            </div>
-            <div>
-              <label className="block text-xs text-zinc-400 mb-1">Charged to</label>
-              <input
-                type="date"
-                value={range.to}
-                min={range.from || undefined}
-                onChange={(e) => setRange((r) => ({ ...r, to: e.target.value }))}
-                className={inputCls}
-              />
-            </div>
-            <div>
-              <label className="block text-xs text-zinc-400 mb-1">Restaurant</label>
-              <select value={shopId} onChange={(e) => setShopId(e.target.value)} className={inputCls}>
-                <option value="">All</option>
+          <div className="mt-4">
+            <p className="text-xs font-medium text-zinc-500 mb-2">When the payment was charged</p>
+            <RangePicker range={range} onChange={setRange} />
+          </div>
+
+          <div className="mt-3 pt-3 border-t border-zinc-100 flex flex-wrap items-end gap-3">
+            <div className="w-full sm:w-64">
+              <label htmlFor="report-restaurant" className="block text-xs text-zinc-400 mb-1">Restaurant</label>
+              <select id="report-restaurant" value={shopId} onChange={(e) => setShopId(e.target.value)} className={inputCls}>
+                <option value="">All restaurants</option>
                 {restaurants.map((r) => (
                   <option key={r.RestaurantID} value={r.RestaurantID}>{r.Name}</option>
                 ))}
               </select>
             </div>
-            <div className="flex items-center gap-1.5 pb-0.5">
+            <div className="ml-auto inline-flex rounded-lg border border-zinc-200 p-0.5 bg-zinc-50" role="tablist">
               {[
-                { key: "today", label: "Today" },
-                { key: "7d", label: "Last 7 days" },
-                { key: "month", label: "This month" }
-              ].map((p) => (
+                { key: "payments", label: "Every payment" },
+                { key: "days", label: "By day" }
+              ].map((v) => (
                 <button
-                  key={p.key}
-                  onClick={() => applyPreset(p.key)}
-                  className="px-3 py-1.5 text-xs font-semibold rounded-lg border bg-white text-zinc-600 border-zinc-200 hover:bg-zinc-50 transition"
+                  key={v.key}
+                  role="tab"
+                  aria-selected={view === v.key}
+                  onClick={() => setView(v.key)}
+                  className={`px-3 py-1.5 text-xs font-semibold rounded-md transition ${
+                    view === v.key ? "bg-white text-zinc-900 shadow-sm" : "text-zinc-500 hover:text-zinc-800"
+                  }`}
                 >
-                  {p.label}
+                  {v.label}
                 </button>
               ))}
             </div>
@@ -511,6 +723,63 @@ export default function PaymentReport({ restaurants = [], onRowClick }) {
           <div className="px-5 py-12 text-center text-zinc-400 text-sm">
             No settled payments in this date range.
           </div>
+        ) : view === "days" ? (
+          <div className="overflow-x-auto">
+            <table className="w-full min-w-[1100px] text-sm">
+              <thead>
+                <tr className="text-left text-xs text-zinc-400 border-b border-zinc-100">
+                  <SortTh label="Day" k="date" sort={sort} onSort={toggleSort} />
+                  <th className="px-4 py-2.5 font-medium text-right">Payments</th>
+                  <SortTh label="Bill paid" k="bill" sort={sort} onSort={toggleSort} align="right" />
+                  <SortTh label="Tip" k="tip" sort={sort} onSort={toggleSort} align="right" />
+                  <SortTh label="Service charge" k="fee" sort={sort} onSort={toggleSort} align="right" />
+                  <SortTh label="Paid" k="paid" sort={sort} onSort={toggleSort} align="right" />
+                  <SortTh label="Platform fee" k="platform" sort={sort} onSort={toggleSort} align="right" />
+                  <SortTh label="Restaurant gets" k="payout" sort={sort} onSort={toggleSort} align="right" />
+                  <th className="px-4 py-2.5 font-medium w-40">Share of paid</th>
+                </tr>
+              </thead>
+              <tbody>
+                {days.map((d) => (
+                  <tr key={d.key} className="border-b border-zinc-50 last:border-0 hover:bg-zinc-50 transition">
+                    <td className="px-4 py-3 text-zinc-800 font-medium whitespace-nowrap">
+                      {d.key === "unknown" ? "No date" : fmtDay(d.key)}
+                    </td>
+                    <td className="num px-4 py-3 text-right text-zinc-500">{d.count}</td>
+                    <td className="num px-4 py-3 text-right text-zinc-700">{fmt(d.billPaid)}</td>
+                    <td className="num px-4 py-3 text-right text-emerald-600">{fmt(d.tip)}</td>
+                    <td className="num px-4 py-3 text-right text-zinc-500">{fmt(d.serviceFee)}</td>
+                    <td className="num px-4 py-3 text-right text-zinc-900 font-semibold">{fmt(d.paid)}</td>
+                    <td className="num px-4 py-3 text-right text-zinc-500">{fmt(d.platformFee)}</td>
+                    <td className="num px-4 py-3 text-right text-zinc-700">{fmt(d.payout)}</td>
+                    <td className="px-4 py-3">
+                      <div className="h-2 rounded-full bg-zinc-100 overflow-hidden" title={`${CURRENCY} ${fmt(d.paid)}`}>
+                        <div
+                          className="h-full rounded-full bg-emerald-500"
+                          style={{ width: `${maxDayPaid ? (d.paid / maxDayPaid) * 100 : 0}%` }}
+                        />
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+              <tfoot>
+                <tr className="border-t border-zinc-200 bg-zinc-50/60 text-sm">
+                  <td className="px-4 py-3 font-semibold text-zinc-700">
+                    {totals ? `${days.length} day${days.length === 1 ? "" : "s"}` : "Totals hidden - narrow the range"}
+                  </td>
+                  <td className="num px-4 py-3 text-right font-semibold text-zinc-700">{totals ? totals.count : "-"}</td>
+                  <td className="num px-4 py-3 text-right font-semibold text-zinc-900">{totals ? fmt(totals.billPaid) : "-"}</td>
+                  <td className="num px-4 py-3 text-right text-zinc-700">{totals ? fmt(totals.tip) : "-"}</td>
+                  <td className="num px-4 py-3 text-right text-zinc-700">{totals ? fmt(totals.serviceFee) : "-"}</td>
+                  <td className="num px-4 py-3 text-right font-bold text-zinc-900">{totals ? `${CURRENCY} ${fmt(totals.paid)}` : "-"}</td>
+                  <td className="num px-4 py-3 text-right text-zinc-700">{totals ? fmt(totals.platformFee) : "-"}</td>
+                  <td className="num px-4 py-3 text-right font-semibold text-zinc-900">{totals ? fmt(totals.payout) : "-"}</td>
+                  <td />
+                </tr>
+              </tfoot>
+            </table>
+          </div>
         ) : (
           <>
             {/* One table at every width. A separate mobile card list would be a
@@ -520,7 +789,7 @@ export default function PaymentReport({ restaurants = [], onRowClick }) {
               Best viewed on a laptop - scroll sideways for all columns.
             </p>
             <div className="overflow-x-auto">
-              <table className="w-full min-w-[1260px] text-sm">
+              <table className="w-full min-w-[1480px] text-sm">
                 <thead>
                   <tr className="text-left text-xs text-zinc-400 border-b border-zinc-100">
                     <SortTh label="Charged" k="date" sort={sort} onSort={toggleSort} />
@@ -530,9 +799,11 @@ export default function PaymentReport({ restaurants = [], onRowClick }) {
                     <th className="px-4 py-2.5 font-medium">Method</th>
                     <th className="px-4 py-2.5 font-medium whitespace-nowrap">Telr ref</th>
                     <SortTh label="Bill paid" k="bill" sort={sort} onSort={toggleSort} align="right" />
-                    <th className="px-4 py-2.5 font-medium text-right">Tip</th>
-                    <th className="px-4 py-2.5 font-medium text-right whitespace-nowrap">Service charge</th>
+                    <SortTh label="Tip" k="tip" sort={sort} onSort={toggleSort} align="right" />
+                    <SortTh label="Service charge" k="fee" sort={sort} onSort={toggleSort} align="right" />
                     <SortTh label="Paid" k="paid" sort={sort} onSort={toggleSort} align="right" />
+                    <SortTh label="Platform fee" k="platform" sort={sort} onSort={toggleSort} align="right" />
+                    <SortTh label="Restaurant gets" k="payout" sort={sort} onSort={toggleSort} align="right" />
                     <th className="px-3 py-2.5 w-10">
                       <span className="sr-only">Copy row</span>
                     </th>
@@ -572,6 +843,8 @@ export default function PaymentReport({ restaurants = [], onRowClick }) {
                       <td className="num px-4 py-3 text-right text-zinc-500">{fmt(t.tipAmount)}</td>
                       <td className="num px-4 py-3 text-right text-zinc-500">{fmt(t.serviceFeeAmount)}</td>
                       <td className="num px-4 py-3 text-right text-zinc-900 font-semibold">{fmt(t.paidAmount)}</td>
+                      <td className="num px-4 py-3 text-right text-zinc-500">{fmt(t.platformFeeAmount)}</td>
+                      <td className="num px-4 py-3 text-right text-zinc-700">{fmt(t.restaurantPayoutAmount)}</td>
                       {/* stopPropagation: the row itself opens the detail modal. */}
                       <td className="px-3 py-3" onClick={(e) => e.stopPropagation()}>
                         <button
@@ -611,6 +884,12 @@ export default function PaymentReport({ restaurants = [], onRowClick }) {
                     </td>
                     <td className="num px-4 py-3 text-right font-bold text-zinc-900">
                       {totals ? `${CURRENCY} ${fmt(totals.paid)}` : "-"}
+                    </td>
+                    <td className="num px-4 py-3 text-right text-zinc-700">
+                      {totals ? fmt(totals.platformFee) : "-"}
+                    </td>
+                    <td className="num px-4 py-3 text-right font-semibold text-zinc-900">
+                      {totals ? fmt(totals.payout) : "-"}
                     </td>
                     <td />
                   </tr>

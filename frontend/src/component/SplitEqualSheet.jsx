@@ -10,22 +10,23 @@ export default function SplitEqualSheet({ total = 0, currency = "AED", onClose, 
   const [tipPreset, setTipPreset] = useState(null); // number | "custom" | null
   const [customTip, setCustomTip] = useState("");
 
-  // Initialise count once on mount.
-  // In continuation mode start at 1 so the current person decides how many
-  // are splitting the REMAINING balance with them.
-  useEffect(() => {
-    if (equalSplitInfo?.numberOfPeople) {
-      // Default to 1: one person (this screen's user) paying their share now.
-      // They can tap + to split the remaining balance with more people.
-      setCount(1);
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  // Continuation mode: an equal split is already running for this table.
+  // The number of people was decided by the FIRST payer and is locked from
+  // then on — later payers can only pay their own fixed share, never re-split
+  // the remaining balance into a new group size.
+  const locked = !!equalSplitInfo;
+  const perPerson = Number(equalSplitInfo?.amountPerPerson || 0);
 
   // Recalculate shares whenever count or total changes.
-  // Always divides `total` evenly — never uses equalSplitInfo.amountPerPerson
-  // so that continuation mode works correctly for any number of people.
+  // Free mode divides `total` evenly by the chosen count.
+  // Locked mode always charges the original per-person amount, capped at the
+  // remaining balance so the last payer settles whatever is left.
   useEffect(() => {
+    if (locked) {
+      const amt = perPerson > 0 ? Math.min(perPerson, total) : total;
+      setShares([{ label: "Your share", amount: +amt.toFixed(2) }]);
+      return;
+    }
     const n = Math.max(count, 1);
     const eq = Math.round((total / n) * 100) / 100;
     const arr = Array.from({ length: n }, (_, i) => ({
@@ -33,17 +34,22 @@ export default function SplitEqualSheet({ total = 0, currency = "AED", onClose, 
       amount: i === n - 1 ? +(total - eq * (n - 1)).toFixed(2) : eq,
     }));
     setShares(arr);
-  }, [count, total]);
+  }, [count, total, locked, perPerson]);
 
   const sum = useMemo(() => shares.reduce((a, s) => a + (+s.amount || 0), 0), [shares]);
   const diff = Math.round((total - sum) * 100) / 100;
-  const ok = Math.abs(diff) < 0.01;
 
   // Fee + tip preview for THIS person's own share (shares[0] = "pays now").
   // Fee is display-only here — the backend always recomputes it from the live
   // DB rate at charge time, this is just so the guest sees the real total
   // before tapping pay.
   const myShare = Number(shares[0]?.amount || 0);
+
+  // Free mode must add up to the full total; locked mode only needs a valid
+  // share that does not exceed the remaining balance.
+  const ok = locked
+    ? myShare > 0 && myShare <= total + 0.01
+    : Math.abs(diff) < 0.01;
   const tipAmount = tipPreset === "custom"
     ? Math.max(0, Number(customTip) || 0)
     : Number(tipPreset) || 0;
@@ -79,13 +85,15 @@ export default function SplitEqualSheet({ total = 0, currency = "AED", onClose, 
                 </div>
               </div>
               <p className="text-xs text-gray-500 px-1">
-                Choose how many people are splitting this remaining amount. Each person will pay their share one at a time.
+                The group size is already set for this bill. Pay your share below — the remaining people pay theirs one at a time.
               </p>
             </div>
           )}
 
           <div className="px-6 pb-4">
-            {/* People Counter */}
+            {/* People Counter — hidden once a split is running: the first payer
+                fixed the group size and it cannot be changed mid-split. */}
+            {!locked && (
             <div className="bg-gray-50 rounded-xl p-4 mb-4 border" style={{ borderColor: "var(--grad-end-soft)" }}>
               <div className="flex items-center justify-center gap-4">
                 <button
@@ -106,8 +114,10 @@ export default function SplitEqualSheet({ total = 0, currency = "AED", onClose, 
                 </button>
               </div>
             </div>
+            )}
 
             {/* Amounts */}
+            {!locked && (
             <div className="grid gap-2 mb-3">
               {shares.map((s, i) => (
                 <div key={i} className="flex items-center justify-between border rounded-xl p-2"
@@ -135,11 +145,15 @@ export default function SplitEqualSheet({ total = 0, currency = "AED", onClose, 
                 </div>
               ))}
             </div>
+            )}
 
-            {/* Validation */}
+            {/* Validation — only meaningful in free mode, where the guest can
+                edit the individual amounts. */}
+            {!locked && (
             <div className={`p-3 rounded-lg text-center mb-3 ${ok ? "bg-green-50 text-green-700" : "bg-amber-50 text-amber-700"}`}>
               {ok ? "✓ Amounts match perfectly" : `Difference: ${fmt(diff)} ${currency}`}
             </div>
+            )}
 
             {/* Your share breakdown (fee always applies, tip optional) */}
             {ok && myShare > 0 && (
@@ -238,10 +252,8 @@ export default function SplitEqualSheet({ total = 0, currency = "AED", onClose, 
                 onClick={() => onConfirm(shares, tipAmount)}
                 className="btn w-full h-12 rounded-xl disabled:opacity-50"
               >
-                {equalSplitInfo
-                  ? count === 1
-                    ? `Pay ${fmt(totalToPay)} ${currency}`
-                    : `Pay my share · ${fmt(totalToPay)} ${currency}`
+                {locked
+                  ? `Pay my share · ${fmt(totalToPay)} ${currency}`
                   : `Confirm equal split · Pay ${fmt(totalToPay)} ${currency}`}
               </button>
 

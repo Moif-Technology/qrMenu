@@ -87,7 +87,11 @@ export async function createPendingSession(session) {
  * if 0 rows matched (already claimed by someone else, already terminal, or
  * the row doesn't exist e.g. process never got past /create).
  */
-async function claimSession(orderRef, allowedStatuses = ["PENDING", "AUTHORISED"]) {
+// Every caller has just re-verified with Telr that the charge is authorised,
+// so a row we earlier wrote off (EXPIRED after a slow card page, DECLINED
+// before a retry on the same Telr page) must still settle. SETTLING/SETTLED
+// stay excluded - that is the double-settle guard.
+async function claimSession(orderRef, allowedStatuses = ["PENDING", "AUTHORISED", "EXPIRED", "DECLINED", "CANCELLED"]) {
   const pool = await connectToPaymentDb();
   const req = pool.request();
   req.input("OrderRef", mssql.NVarChar(100), orderRef);
@@ -195,6 +199,116 @@ async function settleClaimedRow(orderRef, row, telrRef, settleFn) {
   }
 }
 
+/**
+ * Durable lookup by the sessionKey Telr sends back on the return URL (it does
+ * NOT send the order ref). Used when the in-memory session is gone - backend
+ * restart / app-pool recycle while the guest was paying.
+ */
+export async function getSessionRowByKey(sessionKey) {
+  if (!sessionKey) return null;
+  try {
+    const rows = await queryPaymentDb(
+      `SELECT TOP 1 OrderRef, Token, TableID, TransID, Mode, Amount FROM dbo.PaymentSession WHERE SessionKey = @SessionKey`,
+      { SessionKey: String(sessionKey).slice(0, 80) }
+    );
+    return rows[0] || null;
+  } catch (err) {
+    console.error("[PaymentSession] getSessionRowByKey failed:", err.message);
+    return null;
+  }
+}
+
+/**
+ * Claim for the redirect handler's inline save (it settles from its in-memory
+ * session, not through claimAndSettle). Without this the reconciler / webhook
+ * could settle the same charge in the same second and record it twice.
+ *   "claimed" - this caller owns the settlement (finish with markSessionSettled,
+ *               or releaseClaim on failure)
+ *   "taken"   - another path is settling / has settled it: do NOT save
+ *   "norow"   - no durable row was ever written: nothing else can settle it
+ */
+export async function claimForInlineSettle(orderRef) {
+  try {
+    if (await claimSession(orderRef)) return "claimed";
+    const rows = await queryPaymentDb(`SELECT TOP 1 1 AS x FROM dbo.PaymentSession WHERE OrderRef = @OrderRef`, { OrderRef: orderRef });
+    return rows.length ? "taken" : "norow";
+  } catch (err) {
+    console.error("[PaymentSession] claimForInlineSettle failed:", err.message);
+    return "norow";
+  }
+}
+export const releaseClaim = (orderRef) => releaseSessionBackToAuthorised(orderRef);
+
+/**
+ * Bill-share other guests are paying on this KOT right now (sessions opened in
+ * the last `minutes`). /api/telr/create uses it so a second guest cannot start
+ * paying money that is already at Telr - the only point where a double charge
+ * can still be prevented. Fails open (0): a DB hiccup must not block checkout.
+ */
+// ponytail: 3 min covers a normal checkout; a slower one that lands after someone else paid is caught by assertPayable (REFUND_DUE)
+export const IN_FLIGHT_MINUTES = 3;
+
+/**
+ * The same guest starting over (pressed Back on Telr's page, tapped Pay again):
+ * their previous unpaid checkout must not block the new one. sessionKey is a
+ * 192-bit secret only that browser holds. If the old Telr page is paid anyway,
+ * the charge still settles, or is flagged REFUND_DUE if the bill is covered.
+ */
+export async function supersedeSession(sessionKey, kotMasterID) {
+  if (!sessionKey) return;
+  try {
+    await queryPaymentDb(
+      `UPDATE dbo.PaymentSession SET Status = 'CANCELLED', UpdatedAt = GETDATE()
+       WHERE SessionKey = @SessionKey AND TransID = @TransID AND Status = 'PENDING'`,
+      { SessionKey: String(sessionKey).slice(0, 80), TransID: toNum(kotMasterID) }
+    );
+  } catch (err) {
+    console.error("[PaymentSession] supersedeSession failed:", err.message);
+  }
+}
+export async function getInFlightBillShare(kotMasterID, minutes = IN_FLIGHT_MINUTES) {
+  try {
+    const rows = await queryPaymentDb(
+      `SELECT ISNULL(SUM(Amount - ISNULL(ServiceFeeAmount, 0) - ISNULL(TipAmount, 0)), 0) AS s
+       FROM dbo.PaymentSession
+       WHERE TransID = @TransID AND Status IN ('PENDING', 'AUTHORISED', 'SETTLING')
+         AND CreatedAt >= DATEADD(minute, -@Minutes, GETDATE())`,
+      { TransID: toNum(kotMasterID), Minutes: minutes }
+    );
+    return Number(rows[0]?.s) || 0;
+  } catch (err) {
+    console.error("[PaymentSession] getInFlightBillShare failed:", err.message);
+    return 0;
+  }
+}
+
+/**
+ * Telr charged the card but the bill was already covered (two guests paid the
+ * same bill). Terminal: nothing is saved to dbo.Payment, and the charge is
+ * listed in PaymentAttempts as REFUND_DUE so it can be refunded in the Telr
+ * portal instead of silently disappearing.
+ */
+export async function markRefundDue(orderRef) {
+  if (!orderRef) return;
+  try {
+    const pool = await connectToPaymentDb();
+    const rs = await pool.request().input("OrderRef", mssql.NVarChar(100), orderRef).query(`
+      UPDATE dbo.PaymentSession SET Status = 'REFUND_DUE', UpdatedAt = GETDATE()
+      OUTPUT INSERTED.ShopID, INSERTED.TransID, INSERTED.TableID, INSERTED.Amount, INSERTED.Mode
+      WHERE OrderRef = @OrderRef AND Status NOT IN ('SETTLED', 'REFUND_DUE')`);
+    const row = rs.recordset?.[0];
+    if (!row) return;
+    await queryPaymentDb(
+      `INSERT INTO dbo.PaymentAttempts (ShopID, TransID, TableID, Amount, Mode, Status, OrderRef, CreatedAt)
+       VALUES (@ShopID, @TransID, @TableID, @Amount, @Mode, 'REFUND_DUE', @OrderRef, GETDATE())`,
+      { ShopID: row.ShopID, TransID: row.TransID, TableID: row.TableID, Amount: row.Amount, Mode: row.Mode, OrderRef: orderRef }
+    );
+    console.error(`[PaymentSession] REFUND DUE: orderRef=${orderRef} kot=${row.TransID} amount=${row.Amount} - charged at Telr but the bill was already paid.`);
+  } catch (err) {
+    console.error("[PaymentSession] markRefundDue failed for orderRef:", orderRef, err.message);
+  }
+}
+
 export async function claimAndSettle(orderRef, telrRef, settleFn) {
   const row = await claimSession(orderRef);
   if (!row) {
@@ -231,6 +345,28 @@ export async function claimAndSettlePublic(orderRef, telrRef, settleFn) {
  * Table 15 incident). Fails open (returns []) on any DB error so a hiccup
  * here never blocks checkout - same tolerance as the rest of this file.
  */
+/**
+ * True when a guest has a Telr checkout open on this KOT (last 30 min, the
+ * same window the reconcile job treats as live). Used before adding items to
+ * a takeaway order. Fails CLOSED: on a DB error the guest places a new order
+ * instead, which is safer than letting a stale smaller amount settle the bill.
+ */
+// ponytail: check-then-commit, a Telr session opened in the same second can slip through; lock in the pay route if that ever matters
+export async function hasOpenPaymentSession(kotMasterID) {
+  try {
+    const rows = await queryPaymentDb(
+      `SELECT TOP 1 1 AS x FROM dbo.PaymentSession
+       WHERE TransID = @TransID AND Status IN ('PENDING', 'AUTHORISED', 'SETTLING')
+         AND CreatedAt >= DATEADD(minute, -30, GETDATE())`,
+      { TransID: toNum(kotMasterID) }
+    );
+    return rows.length > 0;
+  } catch (err) {
+    console.error("[PaymentSession] hasOpenPaymentSession failed for kotMasterID:", kotMasterID, err.message);
+    return true;
+  }
+}
+
 export async function getClaimedItemIds(kotMasterID) {
   const transId = toNum(kotMasterID);
   if (!transId || transId <= 0) return [];
@@ -290,13 +426,17 @@ export async function markSessionAuthorised(orderRef) {
  * Stale PENDING/AUTHORISED rows for the reconciliation script - sessions
  * older than olderThanMinutes that never reached a terminal state.
  */
-export async function findStaleSessions(olderThanMinutes = 30) {
+export async function findStaleSessions(olderThanMinutes = 30, maxAgeHours = 24) {
+  // ponytail: maxAgeHours keeps the scheduled run to recent sessions only, so
+  // turning the cron on does not drag in the historical backlog. Sweep older
+  // rows deliberately by passing a big maxAgeHours.
   return queryPaymentDb(
     `SELECT * FROM dbo.PaymentSession
      WHERE Status IN ('PENDING', 'AUTHORISED')
        AND CreatedAt < DATEADD(MINUTE, -@Minutes, GETDATE())
+       AND CreatedAt > DATEADD(HOUR, -@MaxAgeHours, GETDATE())
      ORDER BY CreatedAt ASC`,
-    { Minutes: olderThanMinutes }
+    { Minutes: olderThanMinutes, MaxAgeHours: maxAgeHours }
   );
 }
 

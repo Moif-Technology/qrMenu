@@ -2,6 +2,8 @@
 import mssql from "mssql";
 import { queryPaymentDb, connectToPaymentDb, connectToDb } from "../config/dbConfig.js";
 import { settleKotToSales } from "./settlement.service.js";
+import { releasePaidTakeawayKot } from "./takeaway.service.js";
+import { markRefundDue } from "./paymentSessionStore.js";
 
 const T_PAYMENT = "dbo.Payment";
 const q = (n) => `[${n}]`;
@@ -63,10 +65,11 @@ function buildPaymentInsertSql(includeTableId = false, includeFee = false) {
     "@PlatformFeeAmount", "@OrderRef", "@TranRef", "@AuthCode", "GETDATE()"
   ];
 
-  if (includeTableId) {
-    baseFields.push(q("TableID"));
-    baseParams.push("@TableID");
-  }
+  // Always written: Payment.TableID is NOT NULL, and takeaway has no table
+  // (0, like its KOT). Leaving the column out failed the insert AFTER the
+  // card was charged.
+  baseFields.push(q("TableID"));
+  baseParams.push(includeTableId ? "@TableID" : "0");
 
   if (includeFee) {
     baseFields.push(q("ServiceFeeAmount"), q("TipAmount"));
@@ -183,6 +186,107 @@ async function queryPaymentWithFilters(tx, filters, selectFields = "*", orderBy 
  * Runs against Moifcore using a fresh connection – outside the PaymentGateway
  * transaction so a KOTMaster update failure never rolls back the payment.
  */
+/* ---------------- Telr order label ---------------- */
+
+const MODE_LABEL = { "pay-full": "Full", "split-equal": "Split equal", "split-custom": "Split custom", "split-items": "Split items" };
+
+/**
+ * What staff see in the Telr receipt email and the Telr portal for this
+ * checkout: the table NAME the restaurant uses (not the internal TableID),
+ * the order number printed on the KOT, and the kotMasterID (= Payment.TransID
+ * / PaymentSession.TransID in our DB). Built on the server from the KOT, so a
+ * payment can always be traced back even when nothing reached our DB.
+ *   desc: "Table Z2 | Order ZD-3 | KOT 3823 | Split equal"
+ *         "Takeaway ZT-5 | KOT 3805 | Sabeeh | Full"
+ *   cart: "K3823-Z2-ZD3-mh2k9x1a"   (unique per checkout)
+ * Returns null if the KOT can't be read - the caller keeps the client's text.
+ */
+export async function getTelrOrderLabel(kotMasterID, mode = "pay-full") {
+  try {
+    const pool = await connectToDb();
+    const rs = await pool.request().input("id", mssql.BigInt, toInt(kotMasterID)).query(
+      `SELECT km.TableID, km.KotPrefix, km.KotNumber, km.Remarks, t.TableName, t.TableNO
+       FROM dbo.KOTMaster km
+       LEFT JOIN dbo.TableMaster t ON t.TableID = km.TableID
+       WHERE km.kotMasterID = @id`);
+    const km = rs.recordset[0];
+    if (!km) return null;
+    const clean = (v) => String(v ?? "").trim();
+    const orderNo = `${clean(km.KotPrefix)}-${clean(km.KotNumber)}`.replace(/^-|-$/g, "");
+    const takeaway = toInt(km.TableID) === 0;
+    const table = clean(km.TableName) || clean(km.TableNO) || clean(km.TableID);
+    const guest = takeaway ? clean(String(km.Remarks || "").match(/^Name: ([^|\r\n]+)/)?.[1]).slice(0, 20) : "";
+    const parts = takeaway
+      ? [`Takeaway ${orderNo}`.trim(), `KOT ${toInt(kotMasterID)}`, guest, MODE_LABEL[mode] || mode]
+      : [`Table ${table}`, orderNo && `Order ${orderNo}`, `KOT ${toInt(kotMasterID)}`, MODE_LABEL[mode] || mode];
+    const safe = (v) => clean(v).replace(/[^A-Za-z0-9]/g, "");
+    return {
+      // Telr caps both fields at 63 characters.
+      desc: parts.filter(Boolean).join(" | ").slice(0, 63),
+      cart: [`K${toInt(kotMasterID)}`, takeaway ? "TA" : safe(table), safe(orderNo), Date.now().toString(36)]
+        .filter(Boolean).join("-").slice(0, 63),
+    };
+  } catch (err) {
+    console.error("[PAYMENT:SVC] getTelrOrderLabel failed:", err.message);
+    return null;
+  }
+}
+
+/* ---------------- double-payment guard ---------------- */
+
+/** Current bill state of a KOT. exists=false: settled into a sale and deleted, i.e. paid. */
+export async function getBillState(kotMasterID) {
+  const pool = await connectToDb();
+  const rs = await pool.request().input("id", mssql.BigInt, toInt(kotMasterID)).query(
+    `SELECT Amount, ISNULL(QrPaidAmount, 0) AS Paid, RTRIM(ISNULL(QrPaymentStatus, '')) AS QrStatus
+     FROM dbo.KOTMaster WHERE kotMasterID = @id`);
+  const km = rs.recordset[0];
+  if (!km) return { exists: false, remaining: 0, amount: 0 };
+  const remaining = r2(Math.max(0, toNum(km.Amount) - toNum(km.Paid)));
+  return { exists: true, amount: r2(toNum(km.Amount)), remaining, paid: km.QrStatus.toUpperCase() === "PAID" && remaining <= 0.01 };
+}
+
+/**
+ * Called first by every save*Payment, after Telr has already charged the card.
+ *  - This exact Telr order is already in dbo.Payment (retry after a crash,
+ *    redirect + reconciler overlap): return that row, never insert it twice.
+ *  - The bill is already fully paid (a second guest paid the same bill): do
+ *    NOT record a second payment; flag the charge REFUND_DUE and throw.
+ * Returns null when the payment should be saved normally.
+ */
+async function assertPayable(kotMasterID, orderRef) {
+  const transId = toInt(kotMasterID);
+  if (orderRef) {
+    const rows = await queryPaymentDb(
+      `SELECT TOP 1 PaymentID, PaidStatus, BalanceAmount FROM ${T_PAYMENT} WHERE ${q("OrderRef")} = @OrderRef`,
+      { OrderRef: String(orderRef) }
+    );
+    if (rows[0]) {
+      console.log("[PAYMENT:SVC] Telr order already recorded, not saving again. orderRef:", orderRef);
+      return {
+        ok: true, alreadyRecorded: true,
+        paymentId: rows[0].PaymentID, PaymentID: rows[0].PaymentID,
+        paidStatus: rows[0].PaidStatus, PaidStatus: rows[0].PaidStatus,
+        balanceAmount: toNum(rows[0].BalanceAmount), BalanceAmount: toNum(rows[0].BalanceAmount),
+      };
+    }
+  }
+  if (transId <= 0) return null;
+  const bill = await getBillState(transId);
+  if (!bill.exists || bill.paid) {
+    if (orderRef) await markRefundDue(orderRef);
+    const err = new Error("This bill is already fully paid - the charge must be refunded");
+    err.refundDue = true;
+    throw err;
+  }
+  return null;
+}
+
+// Settlements still writing SalesMaster. A script must await these before
+// process.exit(), or the payment is saved with no sale (see waitForSettlements).
+const inFlightSettlements = new Set();
+export const waitForSettlements = () => Promise.allSettled([...inFlightSettlements]);
+
 async function updateKotMasterQrPayment(kotMasterID, totalPaidAmount, balanceAmount, paidStatus, posTipAmount = 0) {
   if (!kotMasterID || kotMasterID <= 0) return;
   try {
@@ -211,9 +315,12 @@ async function updateKotMasterQrPayment(kotMasterID, totalPaidAmount, balanceAmo
       console.warn("[PAYMENT:SVC] updateKotMasterQrPayment: failed to read current KOT amount, falling back to passed balanceAmount:", kmErr.message);
     }
 
+    // PAID only when the CURRENT bill is covered. Items added while a guest
+    // was on the Telr page make the leg "complete" against the old total;
+    // settling then closed the table with the new items never paid.
     const qrPaymentStatus =
-      paidStatus === "PAID"          ? "PAID"    :
-      totalPaidAmount > 0           ? "PARTIAL" : "PENDING";
+      paidStatus === "PAID" && effectiveBalance <= 0.01 ? "PAID"    :
+      totalPaidAmount > 0                               ? "PARTIAL" : "PENDING";
 
     const req = kotPool.request();
     req.input("kotMasterID",      mssql.BigInt,     kotMasterID);
@@ -237,8 +344,25 @@ async function updateKotMasterQrPayment(kotMasterID, totalPaidAmount, balanceAmo
     // When fully paid → settle into SalesMaster / SalesChild and delete KOTMaster.
     // Fire-and-forget: we don't block the payment response on settlement.
     if (qrPaymentStatus === "PAID") {
+      // Takeaway is paid BEFORE it is cooked: settling here would delete the
+      // KOT before the kitchen ever prints it. Release it to the kitchen
+      // instead; the counter closes it on handover. If the check itself
+      // fails, skip settling too - an open paid KOT is recoverable at the
+      // POS, a deleted unprinted one is not.
+      let isTakeaway;
+      try {
+        isTakeaway = await releasePaidTakeawayKot(kotMasterID);
+      } catch (relErr) {
+        console.error("[PAYMENT:SVC] Takeaway check failed, leaving KOT open for the POS:", relErr.message);
+        return;
+      }
+      if (isTakeaway) {
+        console.log("[PAYMENT:SVC] Takeaway KOT paid online, sent to kitchen (not settled):", kotMasterID);
+        return;
+      }
+
       console.log("[PAYMENT:SVC] Payment complete — triggering settlement for kotMasterID:", kotMasterID);
-      settleKotToSales(kotMasterID, { tipAmount: r2(toNum(posTipAmount, 0)) })
+      const settling = settleKotToSales(kotMasterID, { tipAmount: r2(toNum(posTipAmount, 0)) })
         .then(async (settlement) => {
           if (settlement?.alreadySettled) {
             console.log("[PAYMENT:SVC] KOT already settled, skipping.");
@@ -263,7 +387,9 @@ async function updateKotMasterQrPayment(kotMasterID, totalPaidAmount, balanceAmo
         .catch((settleErr) => {
           // Log but never block — payment is already committed
           console.error("[PAYMENT:SVC] Settlement error (payment still recorded):", settleErr.message);
-        });
+        })
+        .finally(() => inFlightSettlements.delete(settling));
+      inFlightSettlements.add(settling);
     }
   } catch (err) {
     console.error("[PAYMENT:SVC] Failed to update KOTMaster QR payment status:", err.message);
@@ -346,6 +472,8 @@ export async function getPaymentMethodById(methodId) {
 
 export async function savePayFullPayment(payload) {
   const { billAmount, tableId, kotMasterID, serviceFeeAmount = 0, tipAmount = 0, orderRef = null, tranRef = null, authCode = null } = payload;
+  const alreadyRecorded = await assertPayable(payload?.kotMasterID, orderRef);
+  if (alreadyRecorded) return alreadyRecorded;
   const telrRef = { orderRef, tranRef, authCode };
   const { billAmt } = validateAmounts(billAmount);
   const feeAmt = r2(toNum(serviceFeeAmount, 0));
@@ -379,7 +507,23 @@ export async function savePayFullPayment(payload) {
         const existingMethodID = toInt(agg.MethodID);
         console.log(`[PAYMENT:SVC] Found existing split group (MethodID=${existingMethodID}), completing it with a new leg row instead of creating MethodID=1`);
 
-        const originalBillAmount = r2(toNum(agg.BillAmount, billAmt));
+        let originalBillAmount = r2(toNum(agg.BillAmount, billAmt));
+        // The bill can have grown since the split started (items added while
+        // a leg was at Telr). Use the KOT's current total, and bring the
+        // earlier legs in line: none of them was the final one after all.
+        const currentBill = await getBillState(transId);
+        if (currentBill.exists && currentBill.amount > originalBillAmount + 0.01) {
+          console.log("[PAYMENT:SVC] Pay full on a split whose bill grew:", originalBillAmount, "->", currentBill.amount);
+          originalBillAmount = currentBill.amount;
+          const fixReq = new mssql.Request(tx);
+          fixReq.input("TransID", mssql.BigInt, transId);
+          fixReq.input("MethodID", mssql.BigInt, existingMethodID);
+          fixReq.input("BillAmount", mssql.Money, originalBillAmount);
+          await fixReq.query(
+            `UPDATE ${T_PAYMENT} SET ${q("BillAmount")} = @BillAmount, ${q("PaidStatus")} = 'PENDING'
+             WHERE ${q("TransID")} = @TransID AND ${q("MethodID")} = @MethodID`
+          );
+        }
         const paidSoFar = r2(toNum(agg.BillSharePaid, 0)); // bill-share paid so far, excludes fee/tip
         const remainingBalance = r2(Math.max(0, originalBillAmount - paidSoFar));
 
@@ -485,7 +629,18 @@ export async function savePayFullPayment(payload) {
     const posTipAmount = r2(tipAmt);
 
     // Update KOTMaster QR payment tracking columns in Moifcore
-    await updateKotMasterQrPayment(transId, r2(billAmt), 0, "PAID", posTipAmount);
+    // Cumulative, not this leg alone: an earlier pay-full on the same KOT
+    // (items were added after it) must still count, or the KOT would drop
+    // back to PARTIAL and the table would never close.
+    let cumulativePaid = r2(billAmt);
+    if (transId > 0) {
+      const paidRows = await queryPaymentDb(
+        `SELECT ISNULL(SUM(${q("PaidBillAmount")}), 0) AS s FROM ${T_PAYMENT} WHERE ${q("TransID")} = @TransID`,
+        { TransID: transId }
+      );
+      cumulativePaid = Math.max(cumulativePaid, r2(toNum(paidRows[0]?.s, 0)));
+    }
+    await updateKotMasterQrPayment(transId, cumulativePaid, 0, "PAID", posTipAmount);
 
     return { ok: true, ...paymentData, tableId: tableId ? toInt(tableId) : null };
   } catch (err) {
@@ -496,6 +651,8 @@ export async function savePayFullPayment(payload) {
 
 export async function saveEqualSplitPayment(payload) {
   const { billAmount, paidAmount, numberOfPeople, kotMasterID, transId: providedTransId, tableId, sessionKey, serviceFeeAmount = 0, tipAmount = 0, orderRef: orderRefIn = null, tranRef: tranRefIn = null, authCode: authCodeIn = null } = payload;
+  const alreadyRecorded = await assertPayable(payload?.kotMasterID, orderRefIn);
+  if (alreadyRecorded) return alreadyRecorded;
   const feeAmt = r2(toNum(serviceFeeAmount, 0));
   const tipAmt = r2(toNum(tipAmount, 0));
   let telrRef = { orderRef: orderRefIn, tranRef: tranRefIn, authCode: authCodeIn };
@@ -753,6 +910,8 @@ export async function saveEqualSplitPayment(payload) {
 
 export async function saveCustomSplitPayment(payload) {
   const { billAmount, paidAmount, kotMasterID, transId: providedTransId, tableId, serviceFeeAmount = 0, tipAmount = 0, orderRef = null, tranRef = null, authCode = null } = payload;
+  const alreadyRecorded = await assertPayable(payload?.kotMasterID, orderRef);
+  if (alreadyRecorded) return alreadyRecorded;
   const telrRef = { orderRef, tranRef, authCode };
   const { billAmt, paidAmt } = validateAmounts(billAmount, paidAmount);
   const feeAmt = r2(toNum(serviceFeeAmount, 0));
@@ -974,6 +1133,8 @@ export async function saveCustomSplitPayment(payload) {
 
 export async function saveItemSplitPayment(payload) {
   const { items, tableId, kotMasterID, totalBillAmount, serviceFeeAmount = 0, tipAmount = 0, orderRef = null, tranRef = null, authCode = null } = payload;
+  const alreadyRecorded = await assertPayable(payload?.kotMasterID, orderRef);
+  if (alreadyRecorded) return alreadyRecorded;
   const telrRef = { orderRef, tranRef, authCode };
   const feeAmt = r2(toNum(serviceFeeAmount, 0));
   const tipAmt = r2(toNum(tipAmount, 0));
@@ -1830,7 +1991,7 @@ export async function settleSplitFromSession(session, telrRef) {
 
     return { ok: false, error: `Unknown split mode: ${mode}` };
   } catch (err) {
-    return { ok: false, error: err?.message || String(err) };
+    return { ok: false, error: err?.message || String(err), refundDue: !!err?.refundDue };
   }
 }
 
@@ -1858,7 +2019,7 @@ export async function settleAnyModeFromPayload(payload, telrRef) {
       });
       return { ok: true, result };
     } catch (err) {
-      return { ok: false, error: err?.message || String(err) };
+      return { ok: false, error: err?.message || String(err), refundDue: !!err?.refundDue };
     }
   }
   return settleSplitFromSession(payload, telrRef);

@@ -1,0 +1,59 @@
+/* Event ordering screens. Scoped to .ev-root so nothing leaks into the menu.
+   Same world as the menu: the textured paper body shows through, dark brown
+   ink, and the tan only on small details. */
+.ev-root {
+  --ev-card: #fdfbf7;
+  --ev-raised: #efe9df;
+  --ev-ink: #3a2e2e;
+  --ev-ink-2: #5e554a;
+  --ev-muted: #7b7266;
+  --ev-line: rgba(58, 46, 46, 0.1);
+  --ev-tan: #8b6f47;
+  --ev-ready: #2f7a4f;
+  --ev-ease: cubic-bezier(0.22, 1, 0.36, 1);
+  color: var(--ev-ink);
+}
+
+.ev-display {
+  font-family: "Fraunces", ui-serif, Georgia, serif;
+  font-variation-settings: "opsz" 96;
+}
+
+/* One entrance for the main column, nothing else moves on its own. */
+@media (prefers-reduced-motion: no-preference) {
+  .ev-rise {
+    animation: ev-rise 420ms var(--ev-ease) both;
+  }
+  .ev-sheet {
+    animation: ev-rise 300ms var(--ev-ease) both;
+  }
+}
+@keyframes ev-rise {
+  from { opacity: 0; transform: translateY(8px); }
+  to { opacity: 1; transform: none; }
+}
+
+/* The pickup ticket: two real notches punched at the perforation line, so the
+   paper texture shows through them. The shadow lives on the wrapper as a
+   drop-shadow because a box-shadow would ignore the notches. */
+.ev-ticket-wrap {
+  filter: drop-shadow(0 1px 2px rgba(58, 46, 46, 0.06)) drop-shadow(0 8px 24px rgba(58, 46, 46, 0.07));
+}
+.ev-ticket {
+  --perf: 176px;
+  background: var(--ev-card);
+  border-radius: 16px;
+  -webkit-mask:
+    radial-gradient(circle 10px at 0 var(--perf), #0000 98%, #000) left / 51% 100% no-repeat,
+    radial-gradient(circle 10px at 100% var(--perf), #0000 98%, #000) right / 51% 100% no-repeat;
+  mask:
+    radial-gradient(circle 10px at 0 var(--perf), #0000 98%, #000) left / 51% 100% no-repeat,
+    radial-gradient(circle 10px at 100% var(--perf), #0000 98%, #000) right / 51% 100% no-repeat;
+}
+.ev-ticket-head {
+  height: var(--perf);
+}
+.ev-perf {
+  margin-inline: 20px;
+  border-top: 1.5px dashed rgba(139, 111, 71, 0.35);
+}

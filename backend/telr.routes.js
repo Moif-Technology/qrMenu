@@ -12,6 +12,8 @@ import {
   getPaidItems,
   settleSplitFromSession,
   settleAnyModeFromPayload,
+  getBillState,
+  getTelrOrderLabel,
 } from "./services/payment.service.js";
 import { queryPaymentDb } from "./config/dbConfig.js";
 import {
@@ -28,7 +30,15 @@ import {
   markSessionFailed,
   markSessionSettled,
   getClaimedItemIds,
+  getSessionRowByKey,
+  claimForInlineSettle,
+  releaseClaim,
+  getInFlightBillShare,
+  supersedeSession,
 } from "./services/paymentSessionStore.js";
+import { reconcilePendingPayments } from "./services/paymentReconciler.js";
+import { getTakeawayOrder } from "./services/takeaway.service.js";
+import { isOrderToken } from "./utils/qr.utils.js";
 
 const router = express.Router();
 
@@ -155,12 +165,23 @@ async function telrCheck(orderRef) {
     throw new Error("Unexpected Telr response");
   }
 
+  // Telr nests the transaction inside the order, with a plain "A" status and
+  // the auth code in .code. Expose it in the shape the rest of this file reads
+  // (transaction.ref / .auth / .status.code) - without this TranRef and
+  // AuthCode were saved as NULL on every payment.
+  const t = data.order.transaction;
+  if (t && !data.transaction) {
+    data.transaction = { ...t, auth: t.code ?? null, status: { code: typeof t.status === "string" ? t.status : t.status?.code } };
+  }
+
   return data;
 }
 
 function buildRedirectUrl(status, orderRef, sessionMeta, extraParams = {}, fallback = {}) {
   const effectiveToken = sessionMeta?.token || fallback?.token || null;
-  const path = effectiveToken ? `/r/${encodeURIComponent(effectiveToken)}` : "";
+  // Takeaway order tokens go back to the guest's ticket (/o/), table tokens to the table (/r/).
+  const route = isOrderToken(effectiveToken) ? "o" : "r";
+  const path = effectiveToken ? `/${route}/${encodeURIComponent(effectiveToken)}` : "";
   const basePath = `/${FRONTEND_BASE_PATH}${path || ""}`.replace(/\/$/, "") || `/${FRONTEND_BASE_PATH}`;
   const url = new URL(basePath, FRONTEND_URL.endsWith("/") ? FRONTEND_URL : `${FRONTEND_URL}/`);
 
@@ -254,7 +275,44 @@ const telrReturnPage = (status, { message, redirectUrl }) => {
 </html>`;
 };
 
-router.post("/api/telr/create", async (req, res) => {
+router.post("/api/telr/create", (req, res) => createTelrOrder(req, res));
+
+// Takeaway "Pay now": the amount comes from the KOT on the server, never from
+// the client, then it is the normal pay-full Telr session for that one KOT.
+router.post("/api/takeaway/orders/:token/pay", async (req, res) => {
+  let order;
+  try {
+    order = await getTakeawayOrder(req.params.token);
+  } catch {
+    return res.status(404).json({ error: "Order not found" });
+  }
+  if (order.status !== "awaiting_payment") {
+    return res.status(409).json({ error: "This order is already paid or closed" });
+  }
+  if (!(order.total > 0)) {
+    return res.status(400).json({ error: "Order has no amount to pay" });
+  }
+  // What is still owed, not the whole bill: part of it may already be paid
+  // (items added while an earlier checkout was open).
+  const owed = (await getBillState(order.kotMasterID)).remaining;
+  if (!(owed > 0)) {
+    return res.status(409).json({ code: "BILL_PAID", error: "This order is already paid. Please refresh the page." });
+  }
+  req.body = {
+    amount: owed,
+    billAmount: owed,
+    cartId: `TA${order.kotMasterID}-${Date.now()}`,
+    description: `Opaia takeaway ${order.orderNo}`,
+    tableId: null,
+    kotMasterID: order.kotMasterID,
+    token: req.params.token,
+    mode: "pay-full",
+    replacesSessionKey: req.body?.replacesSessionKey,
+  };
+  return createTelrOrder(req, res);
+});
+
+async function createTelrOrder(req, res) {
   try {
     const {
       amount,
@@ -315,6 +373,27 @@ router.post("/api/telr/create", async (req, res) => {
       }
     }
 
+    // Double-payment guard. Once the guest is on Telr's page we can no longer
+    // stop the charge, so this is the only place two guests paying the same
+    // bill can be prevented: refuse to start a checkout for money that is
+    // already paid or already at Telr with someone else.
+    if (kotMasterID) {
+      await supersedeSession(req.body?.replacesSessionKey, kotMasterID);
+      const [bill, inFlight] = await Promise.all([getBillState(kotMasterID), getInFlightBillShare(kotMasterID)]);
+      if (!bill.exists || bill.paid) {
+        return res.status(409).json({ code: "BILL_PAID", error: "This bill is already paid. Please refresh the page." });
+      }
+      // Only another guest's live checkout blocks. An amount that merely
+      // differs from our own total is let through, as before.
+      if (inFlight > 0 && Number(amount) > bill.remaining - inFlight + 0.01) {
+        return res.status(409).json({
+          code: "PAYMENT_IN_PROGRESS",
+          error: "Someone is already paying this bill. Please wait a few minutes, refresh, and pay only what is left.",
+          remaining: Math.max(0, Math.round((bill.remaining - inFlight) * 100) / 100),
+        });
+      }
+    }
+
     // Service fee is company-controlled (qrmenu-dashboard admin) and must never
     // be trusted from the client — recompute it here from the current DB rate.
     // Applies to every mode, always on the amount actually being charged in
@@ -338,6 +417,12 @@ router.post("/api/telr/create", async (req, res) => {
       effectiveAmount = Math.round((legBaseAmount + effectiveServiceFeeAmount + requestedTip) * 100) / 100;
     }
 
+    // Shown in Telr's receipt email and portal: table name, order number and
+    // KOT id, so staff can match a Telr payment to the order by eye.
+    const label = kotMasterID ? await getTelrOrderLabel(kotMasterID, mode) : null;
+    const telrCartId = label?.cart || String(cartId);
+    const telrDescription = label?.desc || description;
+
     // Keep return URL short: Telr validates return URLs and may reject long ones.
     // We store token, tableId, kotMasterID, cartId, mode in session (by order_ref/sessionKey);
     // when Telr redirects back we look up by order_ref (Telr adds it) or sessionKey.
@@ -352,8 +437,8 @@ router.post("/api/telr/create", async (req, res) => {
       ivp_test: isTestMode ? "1" : "0",
       ivp_amount: effectiveAmount.toFixed(2),
       ivp_currency: currency,
-      ivp_desc: description,
-      ivp_cart: String(cartId),
+      ivp_desc: telrDescription,
+      ivp_cart: telrCartId,
       ivp_framed: "0",
       return_auth: `${normalizedAppBaseUrl}/api/telr/return/auth${returnQuery}`,
       return_can: `${normalizedAppBaseUrl}/api/telr/return/cancel${returnQuery}`,
@@ -400,8 +485,8 @@ router.post("/api/telr/create", async (req, res) => {
     rememberTelrSession(data.order.ref, {
       amount: effectiveAmount,
       currency,
-      description,
-      cartId: String(cartId),
+      description: telrDescription,
+      cartId: telrCartId,
       tableId,
       kotMasterID,
       token,
@@ -453,7 +538,7 @@ router.post("/api/telr/create", async (req, res) => {
       .status(500)
       .json({ error: "create failed", detail: e?.response?.data || e.message });
   }
-});
+}
 
 /**
  * Record a Telr checkout that did NOT complete (declined or cancelled) so the
@@ -495,15 +580,21 @@ async function handleReturn(req, res, status) {
   if (!sessionMeta && sessionKey) {
     sessionMeta = getSessionByKey(sessionKey);
   }
-  const effectiveOrderRef = orderRefFromQuery || sessionMeta?.orderRef || null;
-  const tokenParam = req.query?.token || req.query?.tok || sessionMeta?.token || null;
-  const tableIdParam = req.query?.tableId ?? req.query?.table_id ?? sessionMeta?.tableId ?? null;
+  // Telr's return carries only our sessionKey, never the order ref. If the
+  // in-memory session is gone (backend restarted / app pool recycled while the
+  // guest was paying) the durable row is the only way to know which order this
+  // is - without it a paid guest came back and nothing was recorded.
+  const durableRow = !sessionMeta && !orderRefFromQuery ? await getSessionRowByKey(sessionKey) : null;
+  let durableSettled = false;
+  const effectiveOrderRef = orderRefFromQuery || sessionMeta?.orderRef || durableRow?.OrderRef || null;
+  const tokenParam = req.query?.token || req.query?.tok || sessionMeta?.token || durableRow?.Token || null;
+  const tableIdParam = req.query?.tableId ?? req.query?.table_id ?? sessionMeta?.tableId ?? durableRow?.TableID ?? null;
   const fallbackMeta = {
     token: tokenParam,
     tableId: tableIdParam,
     // Amount must come from the server-side session only — never from URL params
     // (URL params are customer-controlled and can be tampered with)
-    amount: sessionMeta?.amount ?? undefined,
+    amount: sessionMeta?.amount ?? durableRow?.Amount ?? undefined,
     cartId: sessionMeta?.cartId ?? req.query?.cartId ?? null,
     sessionKey,
   };
@@ -542,7 +633,12 @@ async function handleReturn(req, res, status) {
         const claimed = await claimAndSettle(effectiveOrderRef, fallbackTelrRef, settleAnyModeFromPayload);
         if (claimed.ok) {
           paymentResult = claimed.result;
+          durableSettled = true;
           console.log("[Telr] Settled via PaymentSession fallback (no in-memory session). orderRef:", effectiveOrderRef);
+        } else if (claimed.reason) {
+          // Reconciler / webhook got there first: the payment IS recorded.
+          durableSettled = true;
+          console.log("[Telr] Already settled by another path. orderRef:", effectiveOrderRef);
         } else {
           console.error("[Telr] PaymentSession fallback could not settle - webhook/reconciliation will retry. orderRef:", effectiveOrderRef, "reason:", claimed.reason || claimed.error);
           message = "Payment authorised, but we could not update the order automatically. Please check with staff.";
@@ -573,7 +669,10 @@ async function handleReturn(req, res, status) {
             tipAmount: sessionMeta?.tipAmount ?? 0,
           };
 
-          if (metaForSave.amount && (metaForSave.tableId || metaForSave.kotMasterID)) {
+          const payFullClaim = await claimForInlineSettle(effectiveOrderRef);
+          if (payFullClaim === "taken") {
+            console.log("[Telr] Pay full already settled by another path, not saving again. orderRef:", effectiveOrderRef);
+          } else if (metaForSave.amount && (metaForSave.tableId || metaForSave.kotMasterID)) {
             try {
               paymentResult = await savePayFullPayment({
                 billAmount: metaForSave.billAmount,
@@ -589,10 +688,16 @@ async function handleReturn(req, res, status) {
               await markSessionSettled(effectiveOrderRef, paymentResult?.paymentId ?? paymentResult?.PaymentID);
             } catch (err) {
               console.error("[Telr] Failed to persist pay full payment:", err);
-              message = "Payment authorised, but we could not update the order automatically. Please check with staff.";
+              // Hand it back so the reconciler retries within a minute.
+              // (No-op when the charge was flagged REFUND_DUE.)
+              if (payFullClaim === "claimed") await releaseClaim(effectiveOrderRef);
+              message = err?.refundDue
+                ? "This bill was already paid by someone else. Your payment will be refunded - please tell the staff."
+                : "Payment authorised, but we could not update the order automatically. Please check with staff.";
             }
           } else {
             console.warn("[Telr] Missing data to persist payment after Telr AUTH", { metaForSave });
+            if (payFullClaim === "claimed") await releaseClaim(effectiveOrderRef);
           }
         } else {
           // Split payment (equal / custom / item). Store the Telr-verified amount
@@ -616,6 +721,11 @@ async function handleReturn(req, res, status) {
           // ever written to dbo.Payment / dbo.PaymentItems. Settling inline here
           // makes the DB write unconditional on Telr's own redirect actually landing,
           // which is the one thing we can rely on.
+          const splitClaim = sessionMeta && !sessionMeta.processed ? await claimForInlineSettle(effectiveOrderRef) : null;
+          if (splitClaim === "taken") {
+            sessionMeta.processed = true; // recorded by the reconciler / webhook
+            console.log("[Telr] Split leg already settled by another path, not saving again. orderRef:", effectiveOrderRef);
+          }
           if (sessionMeta && !sessionMeta.processed) {
             // Optimistic lock BEFORE awaiting the DB write, so a near-simultaneous
             // webhook call (Telr calls it independently, timing not guaranteed)
@@ -631,8 +741,11 @@ async function handleReturn(req, res, status) {
               // Undo the lock - nothing was actually saved, so the webhook (if
               // configured) should still be allowed to settle this later.
               sessionMeta.processed = false;
-              console.error("[Telr] Inline split settlement failed - webhook will retry if configured. Reason:", settle.error);
-              message = "Payment authorised, but we could not update the order automatically. Please check with staff.";
+              if (splitClaim === "claimed") await releaseClaim(effectiveOrderRef);
+              console.error("[Telr] Inline split settlement failed - the reconciler will retry. Reason:", settle.error);
+              message = settle.refundDue
+                ? "This bill was already paid by someone else. Your payment will be refunded - please tell the staff."
+                : "Payment authorised, but we could not update the order automatically. Please check with staff.";
             }
           }
 
@@ -667,7 +780,8 @@ async function handleReturn(req, res, status) {
     await markSessionFailed(effectiveOrderRef, "DECLINED");
   }
 
-  const isSplitMode = !!(sessionMeta?.mode && sessionMeta.mode !== "pay-full");
+  const returnMode = sessionMeta?.mode || durableRow?.Mode || null;
+  const isSplitMode = !!(returnMode && returnMode !== "pay-full");
 
   redirectUrl = buildRedirectUrl(
     finalStatus,
@@ -675,12 +789,12 @@ async function handleReturn(req, res, status) {
     sessionMeta || {},
     {
       paymentId: paymentResult?.paymentId || paymentResult?.PaymentID,
-      mode: sessionMeta?.mode || req.query?.mode || null,
+      mode: returnMode || req.query?.mode || null,
       // Tells the frontend the DB write already happened here inline - it should
       // NOT re-POST the split-save endpoint itself (that would either double-count
       // the payment or error out on "already paid" items). Only set for split
       // modes where we actually attempted settlement.
-      settled: isSplitMode ? (sessionMeta?.processed ? "1" : "0") : undefined,
+      settled: isSplitMode ? (sessionMeta?.processed || durableSettled ? "1" : "0") : undefined,
       balanceAmount: paymentResult?.balanceAmount ?? paymentResult?.BalanceAmount,
       paidStatus: paymentResult?.paidStatus ?? paymentResult?.PaidStatus,
     },
@@ -772,16 +886,24 @@ router.post("/api/telr/webhook", async (req, res) => {
     query: req.query,
   });
 
-  const orderRef = req.body?.order_ref || req.body?.orderRef || req.query?.order_ref || null;
-  const statusCode = req.body?.status || null; // "A" = Authorised
+  // Telr's real payload has tran_ref / tran_cartid / tran_status and NO
+  // order_ref; tran_order (the order ref) is only sent once Telr support
+  // enables it for the store. order_ref is kept for manual/test calls.
+  const orderRef = req.body?.order_ref || req.body?.orderRef || req.body?.tran_order || req.query?.order_ref || null;
+  const statusCode = req.body?.tran_status || req.body?.status || null; // "A" = Authorised
 
   console.log("[Telr:Webhook] Received notification:", { orderRef, statusCode, body: req.body });
 
   if (!orderRef) {
-    console.warn("[Telr:Webhook] No order_ref in webhook body — ignoring.");
+    // Can't tell which session this is, but it does tell us a payment just
+    // happened: check every open session with Telr right now instead of
+    // waiting for the next minute's pass.
+    const counts = await reconcilePendingPayments({ minAgeMinutes: 0, maxAgeMinutes: 120 });
+    console.log("[Telr:Webhook] No order ref in body - ran reconcile pass:", counts);
     return;
   }
 
+  let webhookClaimed = false;
   try {
     // Always re-verify with Telr — never trust the webhook body alone
     const telrData = await telrCheck(orderRef);
@@ -829,6 +951,15 @@ router.post("/api/telr/webhook", async (req, res) => {
       return;
     }
 
+    // Same atomic claim the redirect and reconciler take: the in-memory flags
+    // alone cannot stop a redirect that lands during this save.
+    const webhookClaim = await claimForInlineSettle(orderRef);
+    if (webhookClaim === "taken") {
+      console.log("[Telr:Webhook] Already being settled by another path, skipping. orderRef:", orderRef);
+      return;
+    }
+    webhookClaimed = webhookClaim === "claimed";
+
     // Mark as processed before the async work to prevent duplicate settlement
     session.webhookProcessed = true;
 
@@ -858,6 +989,7 @@ router.post("/api/telr/webhook", async (req, res) => {
         await markSessionSettled(orderRef, result?.paymentId ?? result?.PaymentID);
       } else {
         console.warn("[Telr:Webhook] Missing amount/tableId/kotMasterID — cannot settle.", metaForSave);
+        if (webhookClaimed) await releaseClaim(orderRef);
       }
     } else {
       // Split payment — session.processed is already known false here (checked
@@ -872,10 +1004,14 @@ router.post("/api/telr/webhook", async (req, res) => {
         await markSessionSettled(orderRef, settle.result?.paymentId ?? settle.result?.PaymentID);
       } else {
         console.warn(`[Telr:Webhook] Could not settle ${mode} — `, settle.error);
+        if (webhookClaimed) await releaseClaim(orderRef);
       }
     }
   } catch (err) {
     console.error("[Telr:Webhook] Error processing notification:", err.message);
+    // Our claim, our failure: hand it back so the reconciler retries.
+    // (No-op once markSessionSettled / REFUND_DUE has moved the row on.)
+    if (webhookClaimed) await releaseClaim(orderRef);
   }
 });
 

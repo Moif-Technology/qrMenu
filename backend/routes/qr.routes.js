@@ -14,19 +14,22 @@ const BASE_PATH = (process.env.RESTAURANT_BASE_PATH || "opaia").replace(/^\/|\/$
 // POST /api/qr/generate -> { tableId, area? } => { qrCode: base64, url, token }
 router.post("/qr/generate", async (req, res) => {
   try {
-    const { tableId, area = "DININ" } = req.body || {};
+    // kind "event": festival QR that opens the Dine in / Take away choice (/e/).
+    // A counter (takeaway-only) event QR has no table: tableId 0 + area = takeaway AreaID.
+    const { tableId, area = "DININ", kind } = req.body || {};
+    const isEvent = kind === "event";
 
-    if (!tableId) {
-      return res.status(400).json({ 
-        ok: false, 
-        error: "tableId is required" 
+    if (!tableId && !(isEvent && area)) {
+      return res.status(400).json({
+        ok: false,
+        error: "tableId is required"
       });
     }
 
     // Generate token and URL (include restaurant base path so QR opens correct frontend route)
-    const token = makeToken(tableId, area);
+    const token = makeToken(tableId || 0, area);
     const base = FRONT.replace(/\/$/, "");
-    const url = `${base}/${BASE_PATH}/r/${token}`;
+    const url = `${base}/${BASE_PATH}/${isEvent ? "e" : "r"}/${token}`;
 
     // Debug: confirm URL has tableId and area (token encodes both)
     console.log("[QR generate]", { tableId: String(tableId), area: String(area), url });

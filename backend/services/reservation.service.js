@@ -62,7 +62,7 @@ export async function getNextBookingChildIdTx(tx) {
 }
 
 // Helper to check if customer exists by phone number
-async function findCustomerByPhone(phone, tx) {
+export async function findCustomerByPhone(phone, tx) {
   const trimmed = String(phone || "").trim();
   if (!trimmed) return null; // No phone - cannot match by phone
   const req = new mssql.Request(tx);

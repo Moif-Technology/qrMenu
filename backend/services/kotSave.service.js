@@ -2,6 +2,9 @@
 import mssql from "mssql";
 import { connectToDb } from "../config/dbConfig.js";
 import { getSettings } from "./settings.service.js";
+import { createCustomer, findCustomerByPhone } from "./reservation.service.js";
+import { decodeOrderToken, makeOrderToken } from "../utils/qr.utils.js";
+import { hasOpenPaymentSession } from "./paymentSessionStore.js";
 
 const T_IDCTRL = "dbo.IDControlManager";
 const T_KOTM = "dbo.KOTMaster";
@@ -21,12 +24,47 @@ function toNum(n, d = 0) {
   return Number.isFinite(v) ? v : d;
 }
 
+// Matches the KOTMaster.Remarks column width exactly.
+const REMARKS_MAX = 250;
+
+const DEFAULT_COUNTRY_CODE = "971";
+
+/**
+ * Canonicalise a guest mobile to E.164 ("+971501234567") so the same human is
+ * matched against one CustomerMaster row no matter how they typed it.
+ * Returns "" when the number is absent or unusable - the phone is OPTIONAL,
+ * so callers treat "" as "no customer" rather than as an error.
+ */
+function normalizeCustomerPhone(phone) {
+  let raw = String(phone ?? "").trim().replace(/[^0-9+]/g, "");
+  if (!raw) return "";
+
+  // 00971... is the same as +971...
+  if (raw.startsWith("00")) raw = `+${raw.slice(2)}`;
+
+  let digits = raw.replace(/\D/g, "");
+  if (!raw.startsWith("+")) {
+    // Local forms: "0501234567" / "501234567" -> assume the default country.
+    digits = digits.replace(/^0+/, "");
+    if (!digits.startsWith(DEFAULT_COUNTRY_CODE)) {
+      digits = `${DEFAULT_COUNTRY_CODE}${digits}`;
+    }
+  }
+
+  // Outside E.164 bounds it is not a phone number - drop it instead of
+  // failing the order.
+  if (digits.length < 7 || digits.length > 15) return "";
+  return `+${digits}`.slice(0, 25);
+}
+
 /** Extract a numeric TableID if QR sends like "TABLE-02" */
 function resolveTableId(anyId) {
   if (anyId == null) return 0;
-  const digits = String(anyId).match(/\d+/g);
+  // First digit run only. Concatenating every run silently routed labels like
+  // "T-1 B-2" to table 12 and "VIP-2-A3" to table 23.
+  const digits = String(anyId).match(/\d+/);
   if (!digits) return toInt(anyId, 0);
-  return toInt(digits.join(""), 0);
+  return toInt(digits[0], 0);
 }
 
 // VB-style counter with row lock
@@ -167,14 +205,55 @@ export async function saveKot(payload) {
   if (!header || items.length === 0)
     throw new Error("header and at least one item are required");
 
-  const tableId = resolveTableId(header.tableId);
-  if (!tableId) throw new Error("Valid numeric TableID required from QR");
+  // A zero or negative quantity used to sail through and write a negative-value
+  // KOT. Wording keeps "payload" so the controller maps it to 400, not 500.
+  items.forEach((line, idx) => {
+    if (toNum(line?.qty, 1) <= 0) {
+      throw new Error(`Invalid quantity in payload for item index ${idx}`);
+    }
+  });
+
+  // Festival / counter takeaway: saved the way the POS saves takeaway -
+  // TableID 0, ChairNo 0, a fresh KOT every time, in a takeaway area
+  // (AreaMaster.TableCreationType = 1).
+  const isTakeaway = header?.orderType === "takeaway";
+
+  const tableId = isTakeaway ? 0 : resolveTableId(header.tableId);
+  if (!isTakeaway && !tableId) throw new Error("Valid numeric TableID required from QR");
 
   // Get AreaID from header
   const areaId = toInt(header?.areaId || header?.areaID || null);
+  if (isTakeaway && !areaId) throw new Error("Takeaway areaId required in payload");
 
   // Get ChairNo from header, default to 1
-  const chairNo = toInt(header?.chairId || header?.chairNo || 1, 1);
+  const chairNo = isTakeaway ? 0 : toInt(header?.chairId || header?.chairNo || 1, 1);
+
+  // Optional: guests may skip the mobile number entirely.
+  const customerPhone = normalizeCustomerPhone(
+    header?.customerPhone ?? header?.mobileNo ?? header?.phone
+  );
+  // Take away needs both: the counter calls the name, the "order ready"
+  // WhatsApp goes to the number. ("payload" -> the controller answers 400.)
+  const takeawayCustomerName = String(header?.customerName || "").trim().slice(0, 40);
+
+  // "Add more" from the guest's order page: append to their own takeaway KOT
+  // (signed order token) instead of opening a new one. Name and mobile are
+  // already on that KOT.
+  let addTo = null;
+  if (isTakeaway && header?.addToOrder) {
+    try {
+      addTo = decodeOrderToken(header.addToOrder);
+    } catch {
+      throw new Error("Invalid addToOrder token (payload)");
+    }
+    // An open Telr page still holds the old, smaller amount - paying it would
+    // mark the bigger bill as paid. (Fails closed: see hasOpenPaymentSession.)
+    if (await hasOpenPaymentSession(addTo.kotMasterID)) throw cannotAddError();
+  }
+
+  if (isTakeaway && !addTo && (!takeawayCustomerName || !customerPhone)) {
+    throw new Error("Takeaway name and mobile are required (payload)");
+  }
 
   // KOT routing (admin setting): "kitchen" -> HOLD (straight to kitchen),
   // "counter" -> SUBMIT (goes to POS/counter for approval first).
@@ -187,6 +266,9 @@ export async function saveKot(payload) {
   } catch (e) {
     console.error("[KOT:SVC] settings read failed, defaulting KotStatus=HOLD:", e?.message || e);
   }
+  // Takeaway always waits at the counter: it is approved there after cash/card
+  // payment, or automatically once the online payment settles.
+  if (isTakeaway) kotStatus = "SUBMIT";
   // Counter mode: first KOT waits for counter approval, so mark its children
   // "PENDING" (not printed yet). Kitchen mode prints immediately with "T".
   const androidPrint = kotStatus === "SUBMIT" ? "PENDING" : "T";
@@ -196,10 +278,67 @@ export async function saveKot(payload) {
   await tx.begin();
 
   try {
+    // 1 is the house "walk-in" customer, used whenever the guest skipped the
+    // mobile number. Only look up / create a real customer when we have one.
+    let customerID = 1;
+    if (customerPhone) {
+      customerID = await findCustomerByPhone(customerPhone, tx);
+      if (!customerID) {
+        customerID = await createCustomer(
+          {
+            name: header?.customerName || "QR Guest",
+            phone: customerPhone,
+            email: header?.customerEmail || "",
+          },
+          tx
+        );
+        console.log("[KOT:SVC] Created QR customer", { customerID });
+      } else {
+        console.log("[KOT:SVC] Reusing QR customer", { customerID });
+        // Fill in the name of a returning customer saved without one.
+        if (takeawayCustomerName) {
+          const nameReq = new mssql.Request(tx);
+          nameReq.input("CustomerID", mssql.BigInt, customerID);
+          nameReq.input("CustomerName", mssql.VarChar(200), takeawayCustomerName);
+          await nameReq.query(`
+            UPDATE dbo.CustomerMaster
+            SET CustomerName = @CustomerName, ContactPerson = @CustomerName
+            WHERE CustomerID = @CustomerID
+              AND (ISNULL(LTRIM(RTRIM(CustomerName)), '') IN ('', '0', 'QR Guest'))`);
+        }
+      }
+    } else {
+      console.log("[KOT:SVC] No mobile number given - using walk-in customer 1");
+    }
+
+    // The area decides the station (festival station 20 vs restaurant 10), so
+    // POS reports split correctly. Takeaway must also point at a real
+    // takeaway area, not a table area picked by a tampered payload.
+    // Dine-in payloads can arrive without an areaId, so fall back to the
+    // table's own area for the station lookup (AreaID on the KOT stays as sent).
+    let areaStationId = 0;
+    if (areaId || tableId) {
+      const areaReq = new mssql.Request(tx);
+      areaReq.input("AreaID", mssql.BigInt, areaId || 0);
+      areaReq.input("TableID", mssql.BigInt, tableId || 0);
+      const areaRs = await areaReq.query(
+        `SELECT TOP 1 ${q("StationID")} AS s, ${q("TableCreationType")} AS tct
+         FROM dbo.AreaMaster
+         WHERE ${q("AreaID")} = CASE WHEN @AreaID > 0 THEN @AreaID
+           ELSE (SELECT TOP 1 ${q("AreaId")} FROM dbo.TableMaster WHERE ${q("TableID")} = @TableID) END`
+      );
+      const area = areaRs.recordset[0];
+      if (isTakeaway && (!area || toInt(area.tct) !== 1)) {
+        throw new Error("Takeaway areaId is not a takeaway area (payload)");
+      }
+      areaStationId = toInt(area?.s, 0);
+    }
+
     // 1) Check if there's an existing KOTMasterID for this TableID and ChairNo
-    // Only check for unpaid KOTs (BillID = 0) that are not cancelled
+    // Only check for unpaid KOTs (BillID = 0) that are not cancelled.
+    // Takeaway never merges: every guest's order is its own KOT.
     const checkExistingReq = new mssql.Request(tx);
-    checkExistingReq.input("TableID", mssql.Int, tableId);
+    checkExistingReq.input("TableID", mssql.BigInt, tableId);
     checkExistingReq.input("ChairNo", mssql.Int, chairNo);
     
     const checkExistingSql = `
@@ -212,7 +351,25 @@ export async function saveKot(payload) {
       ORDER BY ${q("kotMasterID")} DESC
     `;
     
-    const existingKotResult = await checkExistingReq.query(checkExistingSql);
+    // Takeaway only appends while the order still waits at the counter unpaid:
+    // once paid or in the kitchen, extra items are a new order.
+    let existingKotResult = { recordset: [] };
+    if (!isTakeaway) {
+      existingKotResult = await checkExistingReq.query(checkExistingSql);
+    } else if (addTo) {
+      const addReq = new mssql.Request(tx);
+      addReq.input("id", mssql.BigInt, addTo.kotMasterID);
+      existingKotResult = await addReq.query(`
+        SELECT ${q("kotMasterID")}
+        FROM ${T_KOTM} WITH (UPDLOCK, ROWLOCK)
+        WHERE ${q("kotMasterID")} = @id
+          AND ${q("TableID")} = 0
+          AND ${q("CrBy")} = 'DIGIMENU'
+          AND ${q("KotStatus")} = 'SUBMIT'
+          AND ISNULL(${q("BillID")}, 0) = 0
+          AND ISNULL(${q("QrPaymentStatus")}, '') <> 'PAID'`);
+      if (!existingKotResult.recordset.length) throw cannotAddError();
+    }
     let kotMasterID = null;
     let isExistingKot = false;
     
@@ -230,7 +387,9 @@ export async function saveKot(payload) {
     // Existing open KOT means the counter already accepted this order, so any
     // newly added items should print straight to the kitchen (Androidprint "T")
     // even in counter mode. Only a brand-new KOT honours the SUBMIT/"0" routing.
-    const childAndroidPrint = isExistingKot ? "S" : androidPrint;
+    // Takeaway appends join a KOT that is still SUBMIT, so they stay "PENDING"
+    // and print with the rest when the counter / online payment releases it.
+    const childAndroidPrint = isExistingKot && !isTakeaway ? "S" : androidPrint;
 
     // Helper: an item already saved to KOTChild carries its KotChildID.
     // Mirrors Tablet Module saveKot — existing rows are never re-inserted or
@@ -257,11 +416,16 @@ export async function saveKot(payload) {
     // Prefer station from first item if present
     const firstRaw = (items[0]?.product && (items[0].product._raw || {})) || {};
     const stationId =
-      toInt(firstRaw["pm.StationID"]) || toInt(firstRaw["pc.StationID"]) || 0;
+      areaStationId || toInt(firstRaw["pm.StationID"]) || toInt(firstRaw["pc.StationID"]) || 0;
 
-    // 🔹 Ensure remarks is a bounded NVARCHAR(500)
-    let remarks = String(header.note || "");
-    if (remarks.length > 500) remarks = remarks.slice(0, 500);
+    // 🔹 KOTMaster.Remarks is NVARCHAR(250) - bounding it at 500 raised
+    // "String or binary data would be truncated." and rolled back the order.
+    // Takeaway puts the guest's name first so the counter can call it out.
+    const takeawayName = isTakeaway && !isExistingKot ? takeawayCustomerName : "";
+    let remarks = [takeawayName && `Name: ${takeawayName}`, String(header.note || "")]
+      .filter(Boolean)
+      .join(" | ");
+    if (remarks.length > REMARKS_MAX) remarks = remarks.slice(0, REMARKS_MAX);
 
     // 3) Insert or Update Master
     if (!isExistingKot) {
@@ -305,8 +469,9 @@ export async function saveKot(payload) {
       reqM.input("KotStatus", mssql.VarChar(50), kotStatus);
       reqM.input("Dummy", mssql.VarChar(50), "PENDING");
       reqM.input("Upload", mssql.VarChar(50), "PENDING");
-      reqM.input("TableID", mssql.Int, tableId);
+      reqM.input("TableID", mssql.BigInt, tableId);
       reqM.input("ChairNo", mssql.Int, chairNo);
+      reqM.input("CustomerID", mssql.BigInt, customerID);
       if (areaId) {
         reqM.input("AreaID", mssql.BigInt, areaId);
       }
@@ -316,7 +481,7 @@ export async function saveKot(payload) {
       reqM.input("StationID", mssql.Int, stationId);
       reqM.input("CrBy", mssql.VarChar(50), "DIGIMENU");
       reqM.input("ModBy", mssql.VarChar(50), "DIGIMENU");
-      reqM.input("Remarks", mssql.NVarChar(500), remarks);
+      reqM.input("Remarks", mssql.NVarChar(REMARKS_MAX), remarks);
 
       // Build INSERT statement with optional AreaID
       const areaIdField = areaId ? `${q("AreaID")},` : '';
@@ -347,7 +512,7 @@ export async function saveKot(payload) {
           @KotStatus,
           @now,
           @now,
-          1,
+          @CustomerID,
           0,
           CONVERT(time(1), '00:00:00'),
           @TableID, @ChairNo, ${areaIdValue}0, 0,
@@ -373,7 +538,8 @@ export async function saveKot(payload) {
       reqM.input("Tax1AmountM", mssql.Decimal(18, 2), tax1M);
       reqM.input("Amount", mssql.Decimal(18, 2), amountM);
       reqM.input("ModBy", mssql.VarChar(50), "DIGIMENU");
-      reqM.input("Remarks", mssql.NVarChar(500), remarks);
+      reqM.input("Remarks", mssql.NVarChar(REMARKS_MAX), remarks);
+      reqM.input("CustomerID", mssql.BigInt, customerID);
 
       const updateSql = `
         UPDATE ${T_KOTM}
@@ -385,11 +551,25 @@ export async function saveKot(payload) {
             -- at its pre-addition value and POS's Split Payment screen ends up
             -- treating newly added, never-paid items as already covered online.
             ${q("QrBalanceAmount")} = (${q("Amount")} + @Amount) - ISNULL(${q("QrPaidAmount")}, 0),
+            ${q("CustomerID")} = CASE
+              WHEN ISNULL(${q("CustomerID")}, 0) IN (0, 1) THEN @CustomerID
+              ELSE ${q("CustomerID")}
+            END,
             ${q("ModBy")} = @ModBy,
             ${q("ModOn")} = GETDATE(),
+            -- LEFT() caps the running total at the column width: appending
+            -- note after note on one open KOT used to overflow NVARCHAR(250)
+            -- and fail every later send on that table. ISNULL guards against
+            -- a NULL Remarks swallowing the concatenation.
             ${q("Remarks")} = CASE
               WHEN @Remarks = '' THEN ${q("Remarks")}
-              ELSE ${q("Remarks")} + CHAR(13) + CHAR(10) + @Remarks
+              ELSE LEFT(
+                CASE
+                  WHEN ISNULL(${q("Remarks")}, '') = '' THEN @Remarks
+                  ELSE ${q("Remarks")} + CHAR(13) + CHAR(10) + @Remarks
+                END,
+                ${REMARKS_MAX}
+              )
             END
         WHERE ${q("kotMasterID")} = @kotMasterID
       `;
@@ -531,7 +711,18 @@ export async function saveKot(payload) {
 
     await tx.commit();
     console.log("[KOT:SVC] committed");
+
+    const takeawayInfo = {};
+    if (addTo) {
+      takeawayInfo.orderNo = addTo.orderNo;
+      takeawayInfo.orderToken = String(header.addToOrder);
+    } else if (isTakeaway) {
+      takeawayInfo.orderNo = `${payload.__kotPrefix || ""}-${payload.__kotNumber ?? kotMasterID}`.replace(/^-/, "");
+      takeawayInfo.orderToken = makeOrderToken(kotMasterID, takeawayInfo.orderNo);
+    }
+
     return {
+      ...takeawayInfo,
       ok: true,
       kotMasterID,
       kotId: kotMasterID,
@@ -552,6 +743,12 @@ export async function saveKot(payload) {
     );
     throw err;
   }
+}
+
+function cannotAddError() {
+  const err = new Error("This order is already being paid or prepared, so items can't be added to it");
+  err.status = 409;
+  return err;
 }
 
 // alias if you prefer

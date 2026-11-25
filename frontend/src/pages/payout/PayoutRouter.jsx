@@ -15,7 +15,7 @@ function Home() {
   const [user, setUser] = useState(() => getStoredUser());
   const [checking, setChecking] = useState(() => Boolean(localStorage.getItem("dash_token")));
 
-  useEffect(() => {
+  useEffect(() => { 
     let alive = true;
     const token = localStorage.getItem("dash_token");
     if (!token) {

@@ -21,6 +21,10 @@ import qrMenuRoutes from "./routes/qrMenu.routes.js";
 import reservationRoutes from "./routes/reservation.routes.js";
 import settingsRoutes from "./routes/settings.routes.js";
 import tableRoutes from "./routes/table.routes.js";
+import takeawayRoutes from "./routes/takeaway.routes.js";
+import { waChatRouter, waWebhookRouter } from "./routes/waCloud.routes.js";
+import { startReadyPoller } from "./services/waCloud.service.js";
+import { startPaymentReconciler } from "./services/paymentReconciler.js";
 import waitlistRoutes from "./routes/waitlist.routes.js";
 import whatsappRoutes from "./routes/whatsapp.routes.js";
 import { getAutoMigrationStatus, startAutoMigration, stopAutoMigration } from "./services/imageAutoMigration.service.js";
@@ -65,7 +69,17 @@ app.use(cors({
   methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
   allowedHeaders: ["Content-Type", "Authorization"],
 }));
-app.use(express.json({ limit: "10mb" }));
+app.use(express.json({
+  limit: "10mb",
+  // Keep the exact bytes for the WhatsApp webhook signature check (HMAC over the raw body).
+  verify: (req, _res, buf) => {
+    if (req.originalUrl.startsWith("/api/wa/webhook")) req.rawBody = buf;
+  },
+}));
+// Telr posts its transaction advice (webhook) as application/x-www-form-urlencoded.
+// Without this parser req.body is empty and /api/telr/webhook silently drops every
+// notification after already replying 200, so Telr never retries.
+app.use(express.urlencoded({ extended: true, limit: "10mb" }));
 // Rate limiting configuration
 // DISABLED in development - React Strict Mode causes double API calls
 // Only enabled in production for security
@@ -244,6 +258,9 @@ app.use("/api/packages", packageRoutes);
 app.use("/api/pos", kotSaveRoutes); 
 app.use("/api/modifier",modifierRoutes);
 app.use("/api", tableRoutes);
+app.use("/api", takeawayRoutes);
+app.use("/api/wa", waWebhookRouter);
+app.use("/api/admin/wa-chat", waChatRouter);
 app.use("/api", paymentRoutes);
 app.use("/api", reservationRoutes);
 app.use("/api", waitlistRoutes);
@@ -276,6 +293,10 @@ app.use((err, _req, res, _next) => {
 
 const server = app.listen(PORT, "0.0.0.0", () => {
   console.log(`API running at http://0.0.0.0:${PORT}`);
+  // Sends the "order ready" WhatsApp when the POS marks a takeaway KOT READY.
+  startReadyPoller();
+  // Settles Telr payments the browser redirect missed (closed tab, restart).
+  startPaymentReconciler();
 });
 
 

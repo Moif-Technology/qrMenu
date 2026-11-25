@@ -292,6 +292,7 @@ export default function TableSummaryPremium() {
   const navigate = useNavigate();
   const setTableId = useCart((s) => s.setTableId);
   const setToken = useCart((s) => s.setToken);
+  const customerPhone = useCart((s) => s.customerPhone);
 
   // Capture ?order=1 here so test mode survives the redirect to the menu (/),
   // which drops the query string. Persists to sessionStorage for this tab.
@@ -436,7 +437,18 @@ export default function TableSummaryPremium() {
           numberOfPeople,
           items,
           originalBillAmount,
-          customer: {},
+          customer: {
+            phone: String(customerPhone || "").trim(),
+          },
+          // This browser's previous unfinished checkout (guest pressed Back on
+          // Telr's page): the server stops counting it as "someone is paying".
+          replacesSessionKey: (() => {
+            try {
+              return JSON.parse(sessionStorage.getItem("telr:lastSession") || "{}").sessionKey || null;
+            } catch {
+              return null;
+            }
+          })(),
         };
         log("[EQUAL SPLIT] Step 2 - Telr session starting:", {
           mode,
@@ -496,7 +508,7 @@ export default function TableSummaryPremium() {
         setIsPaymentProcessing(false);
       }
     },
-    [isPaymentProcessing],
+    [customerPhone, isPaymentProcessing, showToast],
   );
 
   // "Pay fully" goes straight to the Telr-hosted checkout — no in-app payment
@@ -1957,7 +1969,9 @@ export default function TableSummaryPremium() {
                 return;
               }
 
-              const numberOfPeople = shares.length;
+              // Group size is fixed by the first payer. Later legs send that
+              // original count, not the single share they are paying now.
+              const numberOfPeople = equalSplitInfo?.numberOfPeople || shares.length;
 
               setShowEqualSheet(false);
 
