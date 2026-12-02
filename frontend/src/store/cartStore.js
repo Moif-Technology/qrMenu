@@ -33,7 +33,7 @@ const CUSTOMER_KEY = "qr.customerContact";
 
 // Main menu QR (/opaia/menu?view=1): browse only, no table. Forget any table or
 // festival choice left by an earlier scan. Runs before the stores read storage.
-export const isViewOnlyLink = () =>
+const isViewOnlyLink = () =>
   typeof window !== "undefined" &&
   new URLSearchParams(window.location.search).get("view") === "1";
 
