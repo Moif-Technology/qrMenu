@@ -13,7 +13,7 @@ import { useTranslation } from "react-i18next";
 import Icon from "../component/Icon";
 import ScrollTopButton from "../component/ScrollTopButton";
 import TopBar from "../component/TopBar";
-import { useCart } from "../store/cartStore";
+import { isViewOnlyLink, useCart } from "../store/cartStore";
 import { useUI } from "../store/uiStore";
 
 // 🔌 LIVE API
@@ -443,7 +443,8 @@ export default function MenuPage() {
   // browse the menu + view their bill.
   const [orderingEnabled, setOrderingEnabled] = useState(false);
   const urlOrderOverride = useMemo(() => isOrderMode(), []);
-  const orderMode = orderingEnabled || urlOrderOverride;
+  const viewOnly = useMemo(() => isViewOnlyLink(), []);
+  const orderMode = !viewOnly && (orderingEnabled || urlOrderOverride);
 
   // Chef's Special of the Week (admin-configured featured dishes)
   const [chefSpecial, setChefSpecial] = useState(null);        // active config or null

@@ -31,6 +31,22 @@ const persistMeta = (meta) => {
 const TOKEN_KEY = "qr.tableToken";
 const CUSTOMER_KEY = "qr.customerContact";
 
+// Main menu QR (/opaia/menu?view=1): browse only, no table. Forget any table or
+// festival choice left by an earlier scan. Runs before the stores read storage.
+export const isViewOnlyLink = () =>
+  typeof window !== "undefined" &&
+  new URLSearchParams(window.location.search).get("view") === "1";
+
+if (isViewOnlyLink()) {
+  try {
+    window.localStorage.removeItem(META_KEY);
+    window.localStorage.removeItem(TOKEN_KEY);
+    window.sessionStorage.removeItem("qr.eventOrder");
+  } catch (err) {
+    logWarn("Failed to clear table for view-only menu", err);
+  }
+}
+
 const getInitialToken = () => {
   if (typeof window === "undefined") return null;
   try {
