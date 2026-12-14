@@ -318,7 +318,9 @@ export async function settleKotToSales(kotMasterID, opts = {}) {
       const scReq = new mssql.Request(tx);
       scReq.input("SalesChildID",         mssql.BigInt,           salesChildID);
       scReq.input("SalesID",              mssql.BigInt,           salesID);
-      scReq.input("ProductID",            mssql.BigInt,           toInt(kc.ProductID, 0));
+      // Same station as the bill, so item/group reports split by station too.
+      scReq.input("StationID",            mssql.BigInt,           toInt(km.StationID, 0) || 10);
+      scReq.input("ProductID",           mssql.BigInt,           toInt(kc.ProductID, 0));
       scReq.input("SerialNo",             mssql.VarChar(100),     "0");
       scReq.input("UniqueMultiProductID", mssql.BigInt,           toInt(kc.UniqueProductID, 0));
       scReq.input("ShortDescription",     mssql.VarChar(50),      toStr(kc.ShortDescription, "0").substring(0, 50));
@@ -365,7 +367,7 @@ export async function settleKotToSales(kotMasterID, opts = {}) {
           @GroupID, @Qty, @UnitPrice, @UnitCost,
           @PackQty, @Discount, @LineTotal,
           'POSTED', 0, @HasBarCode,
-          0, 'PENDING',
+          @StationID, 'PENDING',
           'QR MENU', GETDATE(), 'QR MENU', GETDATE(),
           0, @ArabicDescription,
           @DummyQty, @DummyPrice, '0', '0',
